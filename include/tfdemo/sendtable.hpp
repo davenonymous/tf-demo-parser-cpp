@@ -171,6 +171,19 @@ private:
 
 // Reads one send table of a DataTables packet.
 SendTable read_send_table(BitStream &stream);
+// Reads the table of an SVC_SendTable message's data (SendTable_WriteInfos:
+// the table without the flag before it in a DataTables packet).
+SendTable read_send_table_infos(BitStream &stream, bool needs_decoder);
+
+// The CRC of the server's send tables (SendTable_ComputeCRC), which a
+// client sends in clc_ClientInfo and SourceTV checks: the table of every
+// server class in class order, each property as the table declares it. The
+// tables carry all of it but SPROP_ENCODED_AGAINST_TICKCOUNT, a flag that
+// is not networked; it is restored on the integer properties
+// m_flSimulationTime and m_flAnimTime, the ones Team Fortress 2 sets it on
+// (not on the exclude properties that name them).
+// A ParseError of kind State for a registry without classes.
+std::uint32_t send_table_crc(const SendTableRegistry &registry);
 
 // What a lookup finds in the properties of a server class, kept per class
 // of one registry: looked up the first time a class is asked for, and all

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "compression.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 
@@ -10,10 +11,6 @@
 namespace tfdemo::detail {
 
 namespace {
-
-// Decompressed buffers larger than this are refused: no engine buffer
-// comes close, and a hostile size must not allocate gigabytes.
-constexpr std::size_t kMaxDecompressedSize = 64 * 1024 * 1024;
 
 std::uint32_t load_le32(const std::uint8_t *at) noexcept {
 	return std::uint32_t(at[0]) | (std::uint32_t(at[1]) << 8) | (std::uint32_t(at[2]) << 16) |
@@ -57,8 +54,8 @@ private:
 	const char *what_;
 };
 
-void check_size(std::size_t size, const char *what) {
-	if (size > kMaxDecompressedSize) {
+void check_size(std::size_t size, const char *what, std::size_t limit) {
+	if (size > limit) {
 		fail(ErrorKind::Malformed, std::string(what) + " claims " + std::to_string(size) + " decompressed bytes");
 	}
 }
@@ -81,12 +78,12 @@ void copy_back(
 
 }  // namespace
 
-std::vector<std::uint8_t> lzss_decompress(const std::uint8_t *data, std::size_t size) {
+std::vector<std::uint8_t> lzss_decompress(const std::uint8_t *data, std::size_t size, std::size_t limit) {
 	if (size < 8 || std::memcmp(data, "LZSS", 4) != 0) {
 		fail(ErrorKind::Malformed, "not LZSS data");
 	}
 	const std::size_t target = load_le32(data + 4);
-	check_size(target, "LZSS");
+	check_size(target, "LZSS", limit);
 	ByteReader in(data + 8, size - 8, "LZSS");
 	std::vector<std::uint8_t> out;
 	out.reserve(target);
@@ -119,7 +116,7 @@ std::vector<std::uint8_t> lzss_decompress(const std::uint8_t *data, std::size_t 
 	}
 }
 
-std::vector<std::uint8_t> snappy_decompress(const std::uint8_t *data, std::size_t size) {
+std::vector<std::uint8_t> snappy_decompress(const std::uint8_t *data, std::size_t size, std::size_t limit) {
 	ByteReader in(data, size, "Snappy");
 	std::size_t target = 0;
 	for (unsigned shift = 0;; shift += 7) {
@@ -132,7 +129,7 @@ std::vector<std::uint8_t> snappy_decompress(const std::uint8_t *data, std::size_
 			break;
 		}
 	}
-	check_size(target, "Snappy");
+	check_size(target, "Snappy", limit);
 	std::vector<std::uint8_t> out;
 	out.reserve(target);
 	while (!in.at_end()) {
@@ -168,18 +165,22 @@ std::vector<std::uint8_t> snappy_decompress(const std::uint8_t *data, std::size_
 	return out;
 }
 
-std::vector<std::uint8_t> decompress(const std::uint8_t *data, std::size_t size, std::size_t expected_size) {
+std::vector<std::uint8_t> decompress(const std::uint8_t *data, std::size_t size, std::size_t limit) {
 	if (size < 4) {
 		fail(ErrorKind::Truncated, "compressed data without a magic");
 	}
-	std::vector<std::uint8_t> out;
 	if (std::memcmp(data, "LZSS", 4) == 0) {
-		out = lzss_decompress(data, size);
-	} else if (std::memcmp(data, "SNAP", 4) == 0) {
-		out = snappy_decompress(data + 4, size - 4);
-	} else {
-		fail(ErrorKind::Unsupported, "unknown compression " + std::string(reinterpret_cast<const char *>(data), 4));
+		return lzss_decompress(data, size, limit);
 	}
+	if (std::memcmp(data, "SNAP", 4) == 0) {
+		return snappy_decompress(data + 4, size - 4, limit);
+	}
+	fail(ErrorKind::Unsupported, "unknown compression " + std::string(reinterpret_cast<const char *>(data), 4));
+}
+
+std::vector<std::uint8_t> decompress_exactly(const std::uint8_t *data, std::size_t size, std::size_t expected_size) {
+	// A larger size than expected is refused before anything is allocated.
+	std::vector<std::uint8_t> out = decompress(data, size, std::min(expected_size, kMaxDecompressedSize));
 	if (out.size() != expected_size) {
 		fail(ErrorKind::Malformed,
 			"decompressed " + std::to_string(out.size()) + " bytes, expected " + std::to_string(expected_size));

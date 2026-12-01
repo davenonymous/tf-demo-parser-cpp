@@ -118,11 +118,18 @@ TEST(decompresses_lzss) {
 	const std::uint8_t data[] = {'L', 'Z', 'S', 'S', 12, 0, 0, 0, 0x18, 'a', 'b', 'c', 0x00, 0x28, 0x00, 0x00};
 	const auto out = detail::lzss_decompress(data, sizeof(data));
 	CHECK_EQUAL(std::string(out.begin(), out.end()), std::string("abcabcabcabc"));
-	const auto framed = detail::decompress(data, sizeof(data), 12);
+	const auto framed = detail::decompress_exactly(data, sizeof(data), 12);
 	CHECK_EQUAL(framed.size(), 12u);
-	CHECK_THROWS(detail::decompress(data, sizeof(data), 13), ErrorKind::Malformed);
+	CHECK_THROWS(detail::decompress_exactly(data, sizeof(data), 13), ErrorKind::Malformed);
 	const std::uint8_t unknown[] = {'Z', 'S', 'T', 'D', 0};
-	CHECK_THROWS(detail::decompress(unknown, sizeof(unknown), 1), ErrorKind::Unsupported);
+	CHECK_THROWS(detail::decompress_exactly(unknown, sizeof(unknown), 1), ErrorKind::Unsupported);
+}
+
+// A header that tells more than expected is refused before any of the
+// data is read (here, there is none).
+TEST(decompress_exactly_refuses_a_larger_size_before_decompressing) {
+	const std::uint8_t claims_1000[] = {'L', 'Z', 'S', 'S', 0xE8, 0x03, 0, 0};
+	CHECK_THROWS(detail::decompress_exactly(claims_1000, sizeof(claims_1000), 12), ErrorKind::Malformed);
 }
 
 TEST(writes_checked_bits_only_in_range) {

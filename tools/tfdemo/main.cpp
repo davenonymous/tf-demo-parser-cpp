@@ -24,11 +24,14 @@
 #include "tfdemo/parser.hpp"
 #include "tfdemo/splice.hpp"
 #include "tfdemo/writer.hpp"
+#include "values.hpp"
 
 namespace {
 
 using namespace tfdemo;
 using cli::JsonWriter;
+using cli::write_prop_value;
+using cli::write_vector;
 
 constexpr const char *kUsage = R"(usage: tfdemo <command> [options] <demo.dem>
        tfdemo splice [--skip-unplaceable] <demo.dem> <out.dem> <poses.json>
@@ -122,30 +125,6 @@ DemoTick tick_of(const std::string &word) {
 	return tick;
 }
 
-void write_vector(JsonWriter &json, const Vector &v) {
-	json.begin_array().value(v.x).value(v.y).value(v.z).end_array();
-}
-
-void write_prop_value(JsonWriter &json, const PropValue &value) {
-	struct Writer {
-		JsonWriter &json;
-		void operator()(std::monostate) const { json.null(); }
-		void operator()(std::int64_t v) const { json.value(v); }
-		void operator()(float v) const { json.value(v); }
-		void operator()(const Vector &v) const { write_vector(json, v); }
-		void operator()(const VectorXY &v) const { json.begin_array().value(v.x).value(v.y).end_array(); }
-		void operator()(const std::string &v) const { json.value(v); }
-		void operator()(const PropArray &v) const {
-			json.begin_array();
-			for (const auto &element : v) {
-				std::visit(*this, element.value);
-			}
-			json.end_array();
-		}
-	};
-	std::visit(Writer{json}, value.value);
-}
-
 void write_header(JsonWriter &json, const DemoHeader &header) {
 	json.begin_object();
 	json.key("stamp").value(header.stamp);
@@ -225,10 +204,9 @@ int run_summary(const Arguments &args) {
 	write_header(json, parser.state().header());
 	json.key("chat").begin_array();
 	for (const auto &chat : summary.chat) {
-		static constexpr const char *kKinds[] = {"chat", "plain", "notice"};
 		json.begin_object();
 		json.key("tick").value(chat.tick);
-		json.key("kind").value(kKinds[static_cast<int>(chat.kind)]);
+		json.key("kind").value(cli::chat_kind_name(chat.kind));
 		json.key("token").value(chat.token);
 		json.key("client").value(chat.client);
 		json.key("from").value(chat.sender);
@@ -421,7 +399,7 @@ public:
 		json_.key("values").begin_object();
 		for (std::size_t i = 0; i < event.values.size(); ++i) {
 			json_.key(event.descriptor->keys[i].name);
-			std::visit([this](const auto &v) { json_.value(v); }, event.values[i]);
+			cli::write_game_event_value(json_, event.values[i]);
 		}
 		json_.end_object();
 		json_.end_object();
@@ -448,37 +426,7 @@ public:
 	void on_user_message(const ParserState &state, const UserMessage &message) override {
 		json_.begin_object();
 		json_.key("tick").value(state.demo_tick());
-		json_.key("type").value(message.type);
-		json_.key("name").value(message.name);
-		if (const auto *say = std::get_if<SayText2>(&message.body)) {
-			json_.key("client").value(say->client);
-			json_.key("chat").value(say->is_chat);
-			json_.key("message").value(say->message);
-			json_.key("params").begin_array();
-			for (const auto &param : say->params) {
-				json_.value(param);
-			}
-			json_.end_array();
-		} else if (const auto *text = std::get_if<TextMsg>(&message.body)) {
-			json_.key("destination").value(static_cast<int>(text->destination));
-			json_.key("message").value(text->message);
-			json_.key("params").begin_array();
-			for (const auto &param : text->params) {
-				json_.value(param);
-			}
-			json_.end_array();
-		} else if (std::holds_alternative<RawUserMessage>(message.body)) {
-			json_.key("bits").value(static_cast<std::int64_t>(message.data.bit_length()));
-			std::string hex;
-			static constexpr char kDigits[] = "0123456789abcdef";
-			for (const auto byte : message.data.to_bytes()) {
-				hex.push_back(kDigits[byte >> 4]);
-				hex.push_back(kDigits[byte & 15]);
-			}
-			json_.key("data").value(hex);
-		} else {
-			json_.key("decoded").value(true);
-		}
+		cli::write_user_message_members(json_, message);
 		json_.end_object();
 		json_.end_line();
 	}
@@ -596,36 +544,7 @@ int run_entities(const Arguments &args) {
 	// The frame that reached the tick has been handled completely by now.
 	const ParserState &state = parser.state();
 	JsonWriter json(std::cout);
-	json.begin_object();
-	json.key("tick").value(state.demo_tick());
-	json.key("server_tick").value(state.server_tick());
-	json.key("entities").begin_array();
-	for (const Entity *entity : state.entities()) {
-		if (!classes.empty() && classes.count(entity->server_class->name) == 0) {
-			continue;
-		}
-		json.begin_object();
-		json.key("index").value(entity->index);
-		json.key("serial").value(entity->serial);
-		json.key("class").value(entity->server_class->name);
-		json.key("in_pvs").value(entity->in_pvs);
-		// [index, "table.name", value]: names repeat within a class (array
-		// element tables), indices do not.
-		json.key("props").begin_array();
-		for (std::size_t i = 0; i < entity->props.size(); ++i) {
-			if (!entity->props[i].is_set()) {
-				continue;
-			}
-			const FlatProp &prop = entity->server_class->props[i];
-			json.begin_array().value(static_cast<std::int64_t>(i)).value(prop.table_name + "." + prop.name);
-			write_prop_value(json, entity->props[i]);
-			json.end_array();
-		}
-		json.end_array();
-		json.end_object();
-	}
-	json.end_array();
-	json.end_object();
+	cli::write_entities_document(json, state, state.demo_tick(), classes);
 	json.end_line();
 	return 0;
 }

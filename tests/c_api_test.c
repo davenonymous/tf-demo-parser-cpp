@@ -12,6 +12,14 @@
 #include <string.h>
 
 #include "tfdemo.h"
+#if defined(TFDEMO_TEST_NET)
+#include "tfnet.h"
+
+/* The made-up server of c_api_fake_server.cpp, which accepts one connection. */
+void *fake_server_start(char *address, size_t size);
+int fake_server_join(void *server);
+void fake_server_free(void *server);
+#endif
 
 static int failures = 0;
 
@@ -711,10 +719,82 @@ static void test_encoder(const char *path) {
 	tfdemo_free(parser);
 }
 
+#if defined(TFDEMO_TEST_NET)
+/* A connection to a made-up server that accepts it and sends nothing: the
+ * subscriptions, which take effect with the next poll. */
+static void test_net_subscriptions(const char *demo) {
+	char address[64];
+	tfnet_connection *connection = NULL;
+	tfnet_options *options = NULL;
+	void *server = fake_server_start(address, sizeof(address));
+	EXPECT(server != NULL);
+	if (!server) {
+		return;
+	}
+	options = tfnet_options_new(TFNET_SPECTATOR, address);
+	EXPECT(tfnet_options_set_tables(options, demo) == TFDEMO_OK);
+	EXPECT(tfnet_options_set_version(options, "1") == TFDEMO_OK);
+	EXPECT(tfnet_connect(options, &connection) == TFDEMO_OK);
+	EXPECT(fake_server_join(server) == 1);
+	tfnet_options_free(options);
+	if (connection) {
+		EXPECT(tfnet_subscribe_event(connection, "player_death", 1) == TFDEMO_OK);
+		EXPECT(tfnet_subscribe_event(connection, "player_death", 0) == TFDEMO_OK);
+		EXPECT(tfnet_subscribe_events(connection, 1) == TFDEMO_OK);
+		EXPECT(tfnet_subscribe_event(connection, "player_death", 1) == TFDEMO_OK);
+		/* One name cannot be taken out of all events. */
+		EXPECT(tfnet_subscribe_event(connection, "player_death", 0) == TFDEMO_ERROR_ARGUMENT);
+		EXPECT(strstr(tfdemo_last_error(), "all events") != NULL);
+		EXPECT(tfnet_subscribe_events(connection, 0) == TFDEMO_OK);
+		EXPECT(tfnet_subscribe_stats(connection, 86400001) == TFDEMO_ERROR_ARGUMENT);
+		EXPECT(tfnet_subscribe_stats(connection, 1000) == TFDEMO_OK);
+		EXPECT(tfnet_subscribe_stats(connection, 0) == TFDEMO_OK);
+		tfnet_free(connection);
+	}
+	fake_server_free(server);
+}
+
+/* The parts of tfnet.h that need no server: options, arguments, and a
+ * connection that nothing answers; with the test demo's send tables, the
+ * subscriptions of a connection to a made-up server. The live connection is
+ * tested end to end (tests/e2e). */
+static void test_net(const char *demo) {
+	tfnet_connection *connection = (tfnet_connection *)&failures;
+	tfnet_options *options = tfnet_options_new(TFNET_SPECTATOR, "127.0.0.1:1");
+	EXPECT(options != NULL);
+	EXPECT(tfnet_options_new(TFNET_SPECTATOR, NULL) == NULL);
+	EXPECT(tfnet_options_set_name(options, "c_api_test") == TFDEMO_OK);
+	EXPECT(tfnet_options_set_user_info(options, "cl_interp", "0.1") == TFDEMO_OK);
+	EXPECT(tfnet_options_set_user_info(options, "", "x") == TFDEMO_ERROR_ARGUMENT);
+	EXPECT(tfnet_options_set_timeouts(options, 0, 1000) == TFDEMO_ERROR_ARGUMENT);
+	EXPECT(tfnet_options_set_timeouts(options, 1000, 86400001) == TFDEMO_ERROR_ARGUMENT);
+	EXPECT(tfnet_options_set_timeouts(options, 86400000, 86400000) == TFDEMO_OK);
+	EXPECT(tfnet_options_set_timeouts(options, 300, 1000) == TFDEMO_OK);
+	/* Without send tables a connection cannot work. */
+	EXPECT(tfnet_connect(options, &connection) == TFDEMO_ERROR_ARGUMENT);
+	EXPECT(connection == NULL);
+	EXPECT(tfnet_options_set_tables(options, "no such demo.dem") == TFDEMO_ERROR_IO);
+	if (demo && demo[0]) {
+		EXPECT(tfnet_options_set_tables(options, demo) == TFDEMO_OK);
+		/* Nothing listens: refused (NETWORK) or never answered (TIMEOUT). */
+		const tfdemo_status status = tfnet_connect(options, &connection);
+		EXPECT(status == TFDEMO_ERROR_NETWORK || status == TFDEMO_ERROR_TIMEOUT);
+		EXPECT(connection == NULL);
+		EXPECT(tfdemo_last_error()[0] != '\0');
+		test_net_subscriptions(demo);
+	}
+	tfnet_options_free(options);
+	EXPECT(tfnet_simulation_tick(100, 1000, 1) == 1000); /* the base of tick 1000 for entity 1 is 900 */
+}
+#endif
+
 int main(void) {
 	const char *demo = getenv("TFDEMO_TEST_DEMO");
 	test_errors();
 	test_out_pointers_cleared_on_failure();
+#if defined(TFDEMO_TEST_NET)
+	test_net(demo);
+#endif
 	if (demo && demo[0]) {
 		test_demo(demo);
 		test_splice(demo);

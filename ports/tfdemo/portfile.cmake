@@ -6,9 +6,12 @@
 # the release instead (vcpkg_from_github with REF v${VERSION} and its SHA512).
 set(SOURCE_PATH "${CMAKE_CURRENT_LIST_DIR}/../..")
 
+vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS FEATURES net TFDEMO_BUILD_NET)
+
 vcpkg_cmake_configure(
   SOURCE_PATH "${SOURCE_PATH}"
   OPTIONS
+    ${FEATURE_OPTIONS}
     -DTFDEMO_BUILD_TOOLS=OFF
     -DTFDEMO_BUILD_TESTS=OFF
     -DTFDEMO_INSTALL=ON

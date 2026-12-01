@@ -1,7 +1,7 @@
 # tf-demo-parser-cpp
 
 libtfdemo, its C API and the `tfdemo` tool: reading Team Fortress 2 demo files the way the engine's client reads them,
-and writing them.
+and writing them. libtfnet and the `tfsourcetv` tool: the same for a live server, as its client.
 
 ## Language
 
@@ -135,3 +135,45 @@ _Avoid_: scores (those are the player resource's)
 
 **Handler**: The receiver of a parse's callbacks.
 _Avoid_: listener, visitor, analyser (unless it collects a result)
+
+### Live connections
+
+**Connection**: libtfnet's live link to one server, as a spectator or a player, from the handshake to its end.
+_Avoid_: session (tfsourcetv's run is a session), socket
+
+**Spectator**: A client of SourceTV's port that watches what SourceTV broadcasts.
+_Avoid_: viewer, observer (a player watching others is observing)
+
+**Player**: A client of the game port that joins the game.
+_Avoid_: bot, fake client (those are the server's own)
+
+**Datagram**: One UDP payload: connectionless, a split part, compressed, or a netchan packet.
+_Avoid_: packet (unless the netchan packet)
+
+**Netchan packet**: A datagram with a sequence number, the acknowledgement of the other side's, reliable data and
+messages.
+
+**Reliable data**: Messages that must arrive: sent in fragments on a subchannel and again until the other side
+confirms them; a whole block of them is a **transfer**.
+_Avoid_: reliable packet
+
+**Subchannel**: One of the eight slots of reliable data under way, whose bit the other side flips when it got it.
+
+**Handshake**: The connectionless exchange before a netchan exists: the server query, the challenge, the connect.
+_Avoid_: login
+
+**Signon**: The steps after the handshake in which the server sends its state (server info, tables, signon states)
+and the client confirms each, ending in game.
+_Avoid_: loading, joining
+
+**Level change**: A new map on the same connection: the signon runs again and the state starts over.
+_Avoid_: reconnect (the connection stays)
+
+**Send table CRC**: The checksum of the server's send tables a client sends; a server refuses a client whose CRC
+is not its own.
+
+**Subscription**: A source of reports a connection's user asked for (entities, events, chat, ...).
+_Avoid_: filter, listener
+
+**Report**: What a connection tells of a subscribed source, or of its own steps: an event of `poll()`, a line of
+tfsourcetv.

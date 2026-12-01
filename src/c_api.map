@@ -1,8 +1,9 @@
 /* Copyright 2026 davenonymous
  * SPDX-License-Identifier: MIT
  *
- * The symbols libtfdemo.so exports: the C API only. */
+ * The symbols libtfdemo.so exports: the C API only (tfnet_* when built
+ * with TFDEMO_BUILD_NET). */
 {
-  global: tfdemo_*;
+  global: tfdemo_*; tfnet_*;
   local: *;
 };

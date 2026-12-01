@@ -4,6 +4,32 @@ Every release of tf-demo-parser-cpp, newest first, in the format of [Keep a Chan
 and with [Semantic Versioning](https://semver.org/): the C++ API, the C API and the tool's JSON keep compatibility
 within a major version. A release's section is its release notes.
 
+## [Unreleased]
+
+### Added
+
+- **Live server connections.** The new library libtfnet (`tfdemo::tfnet`) connects to a running Team Fortress 2
+  server and follows the game as it happens, either as a SourceTV spectator or as a player on a LAN server
+  (`sv_lan 1`). It builds the same game state a demo does and stays connected through map changes. You choose
+  what you want to hear about: entities and their properties, game events, chat, menus, cvars, console output
+  or connection statistics. See [docs/cpp/network.md](docs/cpp/network.md).
+- **The `tfsourcetv` tool.** Watches a server's SourceTV from the command line and prints what happens as JSON,
+  one line per update or as a single document. It takes commands as arguments or on stdin, dumps entities in
+  the same format as `tfdemo entities`, and its exit code tells why the session ended. See
+  [docs/tfsourcetv.md](docs/tfsourcetv.md).
+- libtfnet is built by default (CMake option `TFDEMO_BUILD_NET`). Packages offer it as the `net` component of
+  `find_package(tfdemo)`, as `tfnet-cpp.pc`, as the vcpkg feature `net` and as the Conan option `net`.
+
+### Changed
+
+- When a demo contains a map change, `DemoParser` now starts over for the new map, as the game does. The
+  string tables, game events and entities of the previous map are dropped; the send tables are kept.
+
+### Fixed
+
+- A broken compressed string table that claims to be larger than its message is now rejected right away,
+  instead of after decompressing up to 64 MiB.
+
 ## [1.1.0] - 2026-11-27
 
 ### Added
@@ -34,5 +60,6 @@ Initial release. libtfdemo is a C++17 library without dependencies that reads an
 with a C API (`libtfdemo`) and the `tfdemo` JSON tool. It is a port of tf-demo-parser 0.7.2 (Rust), corrected
 against the engine.
 
+[Unreleased]: https://github.com/davenonymous/tf-demo-parser-cpp/compare/v1.1.0...HEAD
 [1.1.0]: https://github.com/davenonymous/tf-demo-parser-cpp/releases/tag/v1.1.0
 [1.0.0]: https://github.com/davenonymous/tf-demo-parser-cpp/releases/tag/v1.0.0

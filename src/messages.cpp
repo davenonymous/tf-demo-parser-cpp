@@ -351,7 +351,8 @@ CreateStringTableMessage read_create_string_table(BitStream &stream, int protoco
 		fail(ErrorKind::Malformed, "string table " + m.name + " claims more compressed bytes than it has");
 	}
 	const std::vector<std::uint8_t> compressed = m.data.read_bytes(compressed_size);
-	m.data = BitStream(Bytes::take(detail::decompress(compressed.data(), compressed.size(), decompressed_size)));
+	m.data =
+		BitStream(Bytes::take(detail::decompress_exactly(compressed.data(), compressed.size(), decompressed_size)));
 	return m;
 }
 

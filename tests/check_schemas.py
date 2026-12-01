@@ -4,7 +4,8 @@
 #
 # Runs every command of the tfdemo tool on one demo and validates its output
 # against its JSON Schema in docs/schema/ (draft 2020-12): each line of the
-# JSON lines commands, the one document of the others. Then checks that the
+# JSON lines commands, the one document of the others. tfsourcetv's schema is
+# checked by the end-to-end test, which has a server. Then checks that the
 # tool refuses poses files it cannot take, naming the field, that splice
 # refuses a pose of no entity and skips it with --skip-unplaceable, and that
 # it exits 1 when its output cannot be written (where /dev/full exists).
@@ -19,6 +20,7 @@ import sys
 from jsonschema import Draft202012Validator
 
 JSON_LINES = {"events", "usermessages", "sounds"}
+OTHER_TOOLS = {"tfsourcetv"}
 
 # Poses files splice must refuse, with what its message must name.
 REFUSED_POSES = [
@@ -139,6 +141,8 @@ def main():
 		"anonymize": ["anonymize", demo, str(scratch / "anonymized.dem")],
 	}
 	schemas = {path.name.removesuffix(".schema.json") for path in schema_dir.glob("*.schema.json")}
+	# The schemas of the other tools, checked where those run (tfsourcetv: tests/e2e/e2e.py).
+	schemas -= OTHER_TOOLS
 	if schemas != set(runs):
 		fail(f"the schemas {sorted(schemas)} are not the commands checked {sorted(runs)}")
 	for command, arguments in runs.items():

@@ -10,7 +10,9 @@
 # platform packs an install as an archive. A pushed v* tag also publishes a
 # GitHub release with them, the source tarball and SHA256SUMS, after
 # checking that the tag is the version of include/tfdemo/version.hpp; its
-# notes are the version's section of CHANGELOG.md.
+# notes are the version's section of CHANGELOG.md. A v* tag and a manual run
+# also run the end-to-end test of libtfnet and tfsourcetv against a TF2
+# server in Docker (tests/e2e/run.sh), which the release needs.
 #
 # The test data is the asset of the test-data-2 release (tests/data/README.md),
 # cached between runs under its SHA-256 (TFDEMO_TEST_DATA_SHA256 in
@@ -209,6 +211,7 @@ jobs:
           python3 fuzz/make_corpus.py tests/data/client-start.dem corpus
           build/fuzz/fuzz/demo_fuzzer -max_total_time=60 -artifact_prefix=findings/ corpus/demo
           build/fuzz/fuzz/messages_fuzzer -max_total_time=60 -artifact_prefix=findings/ corpus/messages
+          build/fuzz/fuzz/netchan_fuzzer -max_total_time=60 -artifact_prefix=findings/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -281,12 +284,14 @@ jobs:
           cmake -S tests/consumer -B consumer-find -DCMAKE_PREFIX_PATH="$PWD/prefix"
           cmake --build consumer-find
           consumer-find/consumer
+          consumer-find/consumer_net
           LD_LIBRARY_PATH="$PWD/prefix/lib" consumer-find/consumer_c
       - name: FetchContent
         run: |
           cmake -S tests/consumer -B consumer-fetch -DCONSUMER_FETCH=ON -DTFDEMO_SOURCE_DIR="$PWD"
           cmake --build consumer-fetch --parallel
           consumer-fetch/consumer
+          consumer-fetch/consumer_net
       - name: pkg-config
         run: |
           export PKG_CONFIG_PATH="$PWD/prefix/lib/pkgconfig"
@@ -296,6 +301,9 @@ jobs:
           ./consumer-pc
           gcc tests/consumer/consumer.c "${c_flags[@]}" -o consumer-pc-c
           LD_LIBRARY_PATH="$PWD/prefix/lib" ./consumer-pc-c
+          read -r -a net_flags <<< "$(pkg-config --cflags --libs tfnet-cpp)"
+          g++ -std=c++17 tests/consumer/consumer_net.cpp "${net_flags[@]}" -o consumer-pc-net
+          ./consumer-pc-net
       - name: vcpkg (overlay port)
         run: |
           "${VCPKG_INSTALLATION_ROOT}/vcpkg" install --overlay-ports=ports tfdemo --x-install-root="$PWD/vcpkg-installed"
@@ -305,6 +313,7 @@ jobs:
           cmake --build consumer-vcpkg
           consumer-vcpkg/consumer
           consumer-vcpkg/consumer_c
+          consumer-vcpkg/consumer_net
       - name: Conan
         run: |
           python3 -m pip install --user "conan>=2,<3"
@@ -312,10 +321,31 @@ jobs:
           conan create . --build=missing
           conan create . --build=missing -o "tfdemo/*:shared=True"
 
+  e2e:
+    name: End-to-end (TF2 server in Docker)
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install jsonschema
+        run: python -m pip install "jsonschema==${JSONSCHEMA_VERSION}"
+      - name: Pull the server image
+        run: docker pull ghcr.io/melkortf/tf2-sourcemod/i386:latest
+      - name: Build tfsourcetv and the player check
+        run: |
+          cmake --preset release -DTFDEMO_TEST_DATA=OFF
+          cmake --build build/release --parallel --target tfsourcetv tfnet_player_check
+      - name: Run the end-to-end test
+        run: tests/e2e/run.sh build/release
+
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [format, tidy, build, sanitize, fuzz, differential, consumers]
+    needs: [format, tidy, build, sanitize, fuzz, differential, consumers, e2e]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

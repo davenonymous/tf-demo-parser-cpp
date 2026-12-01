@@ -53,7 +53,11 @@ typedef enum tfdemo_status {
 	TFDEMO_ERROR_UNSUPPORTED = 4, /* valid, but not readable by this library */
 	TFDEMO_ERROR_STATE = 5, /* refers to something not known (yet) */
 	TFDEMO_ERROR_ARGUMENT = 6, /* a wrong argument, such as NULL or an index out of range */
-	TFDEMO_ERROR_INTERNAL = 7 /* anything else, such as running out of memory */
+	TFDEMO_ERROR_INTERNAL = 7, /* anything else, such as running out of memory */
+	/* Of live connections (tfnet.h): */
+	TFDEMO_ERROR_NETWORK = 8, /* the address does not resolve, or the socket fails */
+	TFDEMO_ERROR_TIMEOUT = 9, /* the server did not answer in time */
+	TFDEMO_ERROR_REJECTED = 10 /* the server refused the connection */
 } tfdemo_status;
 
 TFDEMO_API const char *tfdemo_version(void);

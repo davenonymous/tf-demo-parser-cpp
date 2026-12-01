@@ -6,7 +6,9 @@
 
 **libtfdemo** reads and writes Team Fortress 2 demo files (`.dem`), both SourceTV and client demos. It is a
 C++17 library without dependencies, with a C API for other languages and a command line tool, `tfdemo`, that
-prints what a demo contains as JSON.
+prints what a demo contains as JSON. Its companion **libtfnet** connects to a live server as a SourceTV
+spectator or as a player and keeps the same state a demo gives, with the tool `tfsourcetv` that prints what a
+spectator is sent.
 
 Use it to get the scores of a match, to follow players, projectiles and buildings tick by tick, to find
 moments worth a closer look, or to edit a demo and write it back: anonymized for sharing, with chat removed,
@@ -30,8 +32,9 @@ BLU 1	blue	25 kills
   edits possible: change one message, keep every other bit.
 - **It is fast.** A 30 minute 6v6 SourceTV demo parses in about half a second with every entity, and in about
   a tenth of a second without entities.
-- **It is easy to embed.** One C++17 library with no dependencies, a C API exporting only `tfdemo_*`
-  functions, and packages for CMake, pkg-config, vcpkg and Conan.
+- **It is easy to embed.** C++17 libraries with no dependencies, a C API exporting only `tfdemo_*` and
+  `tfnet_*` functions, and packages for CMake, pkg-config, vcpkg and Conan. libtfnet is optional: a build
+  without it has no network code.
 
 ## What it does
 
@@ -50,6 +53,16 @@ BLU 1	blue	25 kills
 - The game state at any moment: players, buildings, projectiles, control points and payload carts.
 - Direct hits of rockets, pipes and other projectiles on players.
 
+**Live**
+
+- Connections to a server as a SourceTV spectator or a player: the handshake, the signon, level changes,
+  reliable data resent as the engine does, user commands, and the server's messages kept in the same state
+  as a demo's.
+- Reports by subscription: entities with chosen properties in every frame, game events, user messages,
+  chat, menus, cvars and console text.
+- The protocol encoding underneath, for reading captured traffic: datagrams, netchan packets, the handshake,
+  every client message.
+
 **Writing**
 
 - Whole demos, every frame and every net message, as the engine writes them.
@@ -63,6 +76,7 @@ BLU 1	blue	25 kills
 | Interface | Use it for |
 |---|---|
 | The `tfdemo` tool | Quick looks into a demo, and scripts with jq or any JSON reader. |
+| The `tfsourcetv` tool | Watching a live server's SourceTV from tests and scripts, as JSON lines. |
 | C++ | The full API: every event and entity, analysis, and writing demos. |
 | C | Other languages, through their C foreign function interface. Reading, the game state, the summary, re-encoding, the pose splice and the entity encoder. |
 
@@ -80,6 +94,7 @@ tfdemo summary match.dem                 # chat, players, scores, kills, rounds
 tfdemo events player_death match.dem     # every kill, as JSON lines
 tfdemo gamestate 20000 match.dem         # everyone's position, health and class at demo tick 20000
 tfdemo anonymize match.dem shared.dem    # a copy without the players' identities
+tfsourcetv 192.168.1.10:27020 --tables server.dem --seconds 60 --event player_death   # a live server's kills
 ```
 
 ### From C++
@@ -149,6 +164,7 @@ int main(void) {
 | [Installation](docs/installation.md) | Release archives, CMake, pkg-config, vcpkg, Conan, build options, platforms. |
 | [Concepts](docs/concepts.md) | What is inside a demo: frames, ticks, entities, tables, events. Start here if demos are new to you. |
 | [The tfdemo tool](docs/cli.md) | Every command with its output, and recipes with jq. |
+| [The tfsourcetv tool](docs/tfsourcetv.md) | Watching a server's SourceTV: options, commands, output, exit codes. |
 | [Examples](docs/examples.md) | Complete programs for common tasks. |
 | **C++** | |
 | [Reading a demo](docs/cpp/reading.md) | The parser, handlers, stepping, the parser state, errors. |
@@ -157,10 +173,12 @@ int main(void) {
 | [Match analysis](docs/cpp/analysis.md) | The match summary, scores, the game state, projectiles, direct hits. |
 | [Writing demos](docs/cpp/writing.md) | Re-encoding, `DemoWriter`, editing net messages, the writers of each part. |
 | [Encoding entities](docs/cpp/entity-encoding.md) | Building entity messages by hand or from the difference of two states. |
+| [Live connections](docs/cpp/network.md) | libtfnet: spectators and players, events, subscriptions; the protocol encoding. |
 | **C** | |
 | [The C API](docs/c-api/overview.md) | Conventions, errors, lifetimes, and using it from Python. |
 | [Reading with C](docs/c-api/reading.md) | Callbacks, entities, events, the game state, the summary. |
 | [Writing with C](docs/c-api/writing.md) | Re-encoding, the pose splice, the encoder. |
+| [Live connections with C](docs/c-api/network.md) | `tfnet.h`: connecting, polling, subscriptions, the state. |
 | **Features** | |
 | [The pose splice](docs/pose-splice.md) | Moving entities in a SourceTV demo. |
 | [Anonymization](docs/anonymization.md) | What is replaced, what is kept, and its limits. |
@@ -168,10 +186,11 @@ int main(void) {
 | [Limitations](docs/limitations.md) | What the library does not do. |
 | [Differences from tf-demo-parser](docs/differences.md) | Where and why libtfdemo decodes differently. |
 | [The demo format](docs/format.md) | Findings about how Team Fortress 2 writes demos. |
-| [JSON Schemas](docs/schema/) | The schema of every `tfdemo` command's output. |
+| [JSON Schemas](docs/schema/) | The schema of every `tfdemo` command's output, and of `tfsourcetv`'s. |
 | [Glossary](CONTEXT.md) | The project's terms. |
 
-The headers in `include/tfdemo/` and `include/tfdemo.h` document every type and function.
+The headers in `include/tfdemo/`, `include/tfnet/`, `include/tfdemo.h` and `include/tfnet.h` document every
+type and function.
 
 ## Platforms and versions
 

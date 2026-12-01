@@ -1,0 +1,558 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "tfsourcetv",
+  "description": "A line of tfsourcetv's JSON lines output (a report, or the end, which is last), or its one JSON document with --document.",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/report"
+    },
+    {
+      "$ref": "#/$defs/end"
+    },
+    {
+      "type": "object",
+      "description": "--document",
+      "properties": {
+        "reports": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/report"
+          }
+        },
+        "end": {
+          "$ref": "#/$defs/end"
+        }
+      },
+      "required": [
+        "reports",
+        "end"
+      ],
+      "additionalProperties": false
+    }
+  ],
+  "$defs": {
+    "report": {
+      "oneOf": [
+        {
+          "description": "The handshake is done; the signon starts.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "connected"
+            },
+            "address": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "address",
+            "version"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "A signon started (also after a level change).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "server_info"
+            },
+            "map": {
+              "type": "string"
+            },
+            "host_name": {
+              "type": "string"
+            },
+            "server_count": {
+              "type": "integer"
+            },
+            "max_clients": {
+              "type": "integer"
+            },
+            "tick_interval": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "seconds; a float that is not finite is null"
+            },
+            "os": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "map",
+            "host_name",
+            "server_count",
+            "max_clients",
+            "tick_interval",
+            "os"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The signon is complete; frames arrive.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "in_game"
+            },
+            "tick": {
+              "type": "integer",
+              "description": "the server tick"
+            }
+          },
+          "required": [
+            "type",
+            "tick"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The server changes the level; the signon runs again.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "level_change"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The connection ended.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "disconnected"
+            },
+            "cause": {
+              "enum": [
+                "server",
+                "timeout",
+                "error",
+                "local"
+              ]
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "cause",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The subscribed entities after a frame.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "frame"
+            },
+            "tick": {
+              "type": "integer",
+              "description": "the server tick"
+            },
+            "entities": {
+              "type": "object",
+              "description": "by entity index",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "null",
+                    "description": "selected by index, but not there or out of the PVS (culled)"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "class": {
+                        "type": "string"
+                      },
+                      "serial": {
+                        "type": "integer"
+                      },
+                      "props": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "$ref": "#/$defs/value"
+                        }
+                      },
+                      "simulation_tick": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "class",
+                      "serial",
+                      "props"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          },
+          "required": [
+            "type",
+            "tick",
+            "entities"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "A game event.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "event"
+            },
+            "tick": {
+              "type": "integer",
+              "description": "the server tick"
+            },
+            "name": {
+              "type": "string"
+            },
+            "values": {
+              "type": "object",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "number",
+                  "boolean",
+                  "null"
+                ]
+              },
+              "description": "By key name; a float that is not finite is null."
+            }
+          },
+          "required": [
+            "type",
+            "tick",
+            "name",
+            "values"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "A user message, with the members of `tfdemo usermessages`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "user_message"
+            },
+            "tick": {
+              "type": "integer",
+              "description": "the server tick"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "tick",
+            "name"
+          ]
+        },
+        {
+          "description": "A chat line.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "chat"
+            },
+            "tick": {
+              "type": "integer",
+              "description": "the server tick"
+            },
+            "kind": {
+              "enum": [
+                "chat",
+                "plain",
+                "notice"
+              ]
+            },
+            "token": {
+              "type": "string",
+              "description": "the TF_Chat_* token of a chat line, else empty"
+            },
+            "client": {
+              "type": "integer"
+            },
+            "sender": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "tick",
+            "kind",
+            "token",
+            "client",
+            "sender",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "A menu (ShowMenu) once complete.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "menu"
+            },
+            "tick": {
+              "type": "integer",
+              "description": "the server tick"
+            },
+            "text": {
+              "type": "string"
+            },
+            "keys": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9
+              }
+            },
+            "display_seconds": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "type",
+            "tick",
+            "text",
+            "keys",
+            "display_seconds"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Cvars the server sets.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "convars"
+            },
+            "tick": {
+              "type": "integer",
+              "description": "the server tick"
+            },
+            "convars": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "tick",
+            "convars"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Console text of the server.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "print"
+            },
+            "tick": {
+              "type": "integer",
+              "description": "the server tick"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "tick",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The connection's statistics.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "stats"
+            },
+            "stats": {
+              "$ref": "#/$defs/stats"
+            }
+          },
+          "required": [
+            "type",
+            "stats"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "A command ran.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "command"
+            },
+            "command": {
+              "type": "string"
+            },
+            "entities": {
+              "type": "integer",
+              "description": "dump: the entities written, -1 when the file could not be written"
+            }
+          },
+          "required": [
+            "type",
+            "command"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "A line of stdin that is no command, or a command the connection refused (such as unsubscribing one event while subscribed to all events).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "error"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "end": {
+      "description": "The session ended; the last line.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "end"
+        },
+        "reason": {
+          "enum": [
+            "seconds",
+            "quit",
+            "stdin",
+            "disconnected",
+            "timeout",
+            "error",
+            "signal"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "stats": {
+          "$ref": "#/$defs/stats"
+        }
+      },
+      "required": [
+        "type",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "stats": {
+      "type": "object",
+      "properties": {
+        "packets_received": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes_received": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "packets_sent": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes_sent": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "packets_lost": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "packets_dropped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reliable_transfers": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "entity_frames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "level_changes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "seconds": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "packets_received",
+        "bytes_received",
+        "packets_sent",
+        "bytes_sent",
+        "packets_lost",
+        "packets_dropped",
+        "reliable_transfers",
+        "entity_frames",
+        "level_changes",
+        "seconds"
+      ],
+      "additionalProperties": false
+    },
+    "value": {
+      "description": "An integer, a float (null when not finite), a vector of two or three floats, a string, an array of such values, or null for a property never sent.",
+      "anyOf": [
+        {
+          "type": [
+            "null",
+            "number",
+            "string"
+          ]
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/value"
+          }
+        }
+      ]
+    }
+  }
+}

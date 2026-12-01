@@ -150,6 +150,9 @@ Every function that can fail returns a `tfdemo_status`. `TFDEMO_OK` is 0. On fai
 | `TFDEMO_ERROR_STATE` | Refers to something not known (yet), such as a property a class does not have. |
 | `TFDEMO_ERROR_ARGUMENT` | A wrong argument: `NULL`, or an index out of range of a getter such as `tfdemo_game_state_player`. What the splice and the encoder refuse has the status of its reason instead. |
 | `TFDEMO_ERROR_INTERNAL` | Anything else, such as running out of memory. |
+| `TFDEMO_ERROR_NETWORK` | Live connections ([network.md](network.md)): the address does not resolve, or the socket fails. |
+| `TFDEMO_ERROR_TIMEOUT` | The server did not answer in time. |
+| `TFDEMO_ERROR_REJECTED` | The server refused the connection; the message has its reason. |
 
 The message is kept per thread. Read it right after a call that failed: it is only meaningful then. Most
 status functions clear it when they start, but some getters (`tfdemo_game_state_player` and the other

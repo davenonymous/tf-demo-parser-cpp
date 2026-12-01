@@ -13,14 +13,15 @@ import re
 
 class TfdemoConan(ConanFile):
     name = "tfdemo"
-    description = "Reads and writes Team Fortress 2 demo files: a C++17 library without dependencies and a C API."
+    description = ("Reads and writes Team Fortress 2 demo files and connects to TF2 servers live: C++17 libraries "
+                   "without dependencies and a C API.")
     license = "MIT"
     url = "https://github.com/davenonymous/tf-demo-parser-cpp"
     homepage = "https://github.com/davenonymous/tf-demo-parser-cpp"
     topics = ("tf2", "team-fortress-2", "demo", "parser", "source-engine")
     settings = "os", "arch", "compiler", "build_type"
-    options = {"shared": [True, False], "fPIC": [True, False], "c_api": [True, False]}
-    default_options = {"shared": False, "fPIC": True, "c_api": True}
+    options = {"shared": [True, False], "fPIC": [True, False], "c_api": [True, False], "net": [True, False]}
+    default_options = {"shared": False, "fPIC": True, "c_api": True, "net": True}
     exports_sources = "CMakeLists.txt", "cmake/*", "include/*", "src/*", "LICENSE.txt", "licenses/*"
 
     def set_version(self):
@@ -43,6 +44,7 @@ class TfdemoConan(ConanFile):
         toolchain.variables["TFDEMO_BUILD_TOOLS"] = False
         toolchain.variables["TFDEMO_BUILD_TESTS"] = False
         toolchain.variables["TFDEMO_BUILD_C_API"] = bool(self.options.c_api)
+        toolchain.variables["TFDEMO_BUILD_NET"] = bool(self.options.net)
         toolchain.variables["TFDEMO_INSTALL"] = True
         toolchain.generate()
 
@@ -62,6 +64,13 @@ class TfdemoConan(ConanFile):
         self.cpp_info.components["tfdemo"].set_property("cmake_target_name", "tfdemo::tfdemo")
         self.cpp_info.components["tfdemo"].set_property("pkg_config_name", "tfdemo-cpp")
         self.cpp_info.components["tfdemo"].libs = ["tfdemo-cpp"]
+        if self.options.net:
+            self.cpp_info.components["tfnet"].set_property("cmake_target_name", "tfdemo::tfnet")
+            self.cpp_info.components["tfnet"].set_property("pkg_config_name", "tfnet-cpp")
+            self.cpp_info.components["tfnet"].libs = ["tfnet-cpp"]
+            self.cpp_info.components["tfnet"].requires = ["tfdemo"]
+            if self.settings.os == "Windows":
+                self.cpp_info.components["tfnet"].system_libs = ["ws2_32"]
         if self.options.c_api:
             self.cpp_info.components["tfdemo_c"].set_property("cmake_target_name", "tfdemo::tfdemo_c")
             self.cpp_info.components["tfdemo_c"].set_property("pkg_config_name", "tfdemo")

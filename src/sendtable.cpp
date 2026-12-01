@@ -5,7 +5,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <unordered_set>
+
+#include "crc32.hpp"
 
 namespace tfdemo {
 
@@ -263,8 +266,13 @@ const char *to_string(SendPropType type) noexcept {
 }
 
 SendTable read_send_table(BitStream &stream) {
+	const bool needs_decoder = stream.read_bool();
+	return read_send_table_infos(stream, needs_decoder);
+}
+
+SendTable read_send_table_infos(BitStream &stream, bool needs_decoder) {
 	SendTable table;
-	table.needs_decoder = stream.read_bool();
+	table.needs_decoder = needs_decoder;
 	table.name = stream.read_string();
 	const unsigned count = stream.read_bits(kPropCountBits);
 	std::shared_ptr<const SendPropDefinition> pending_element;
@@ -409,6 +417,84 @@ const SendTable *SendTableRegistry::find_table(std::string_view name) const {
 		}
 	}
 	return nullptr;
+}
+
+namespace {
+
+// SPROP_ENCODED_AGAINST_TICKCOUNT (public/dt_common.h), above the networked flags.
+constexpr std::uint32_t kEncodedAgainstTickCount = 1u << 16;
+
+void crc_int(detail::Crc32 &crc, std::uint32_t value) {
+	const std::uint8_t bytes[4] = {static_cast<std::uint8_t>(value), static_cast<std::uint8_t>(value >> 8),
+		static_cast<std::uint8_t>(value >> 16), static_cast<std::uint8_t>(value >> 24)};
+	crc.add(bytes, sizeof(bytes));
+}
+
+void crc_float(detail::Crc32 &crc, float value) {
+	std::uint32_t bits = 0;
+	std::memcpy(&bits, &value, sizeof(bits));
+	crc_int(crc, bits);
+}
+
+void crc_text(detail::Crc32 &crc, const std::string &text) { crc.add(text.data(), text.size()); }
+
+// The flags the server's property has: the networked ones and the one the
+// tables leave out. Exclude properties name the excluded property and keep
+// only their own flag.
+std::uint32_t server_flags(const SendPropDefinition &prop) {
+	const bool encoded_against_tick_count = prop.type == SendPropType::Int && !prop.is_exclude() &&
+		(prop.name == "m_flSimulationTime" || prop.name == "m_flAnimTime");
+	return prop.flags | (encoded_against_tick_count ? kEncodedAgainstTickCount : 0u);
+}
+
+// SendTable_CRCTable for one property.
+void crc_prop(detail::Crc32 &crc, const SendPropDefinition &prop) {
+	crc_int(crc, static_cast<std::uint32_t>(prop.type));
+	crc_text(crc, prop.name);
+	crc_int(crc, server_flags(prop));
+	if (prop.type == SendPropType::DataTable || prop.is_exclude()) {
+		crc_text(crc, prop.table_name);
+	} else if (prop.type == SendPropType::Array) {
+		crc_int(crc, prop.element_count);
+	} else {
+		crc_float(crc, prop.low_value);
+		crc_float(crc, prop.high_value);
+		crc_int(crc, prop.bit_count);
+	}
+}
+
+// SendTable_CRCTable: the table's name, its property count and its
+// properties in the order it declares them (an array's element before it).
+void crc_table(detail::Crc32 &crc, const SendTable &table) {
+	crc_text(crc, table.name);
+	std::uint32_t count = 0;
+	for (const auto &prop : table.props) {
+		count += prop.array_element ? 2 : 1;
+	}
+	crc_int(crc, count);
+	for (const auto &prop : table.props) {
+		if (prop.array_element) {
+			crc_prop(crc, *prop.array_element);
+		}
+		crc_prop(crc, prop);
+	}
+}
+
+}  // namespace
+
+std::uint32_t send_table_crc(const SendTableRegistry &registry) {
+	if (!registry.loaded()) {
+		fail(ErrorKind::State, "a send table CRC of no server classes");
+	}
+	detail::Crc32 crc;
+	for (const ServerClass &server_class : registry.classes()) {
+		const SendTable *table = registry.find_table(server_class.table_name);
+		if (!table) {
+			fail(ErrorKind::State, "server class " + server_class.name + " has no table " + server_class.table_name);
+		}
+		crc_table(crc, *table);
+	}
+	return crc.value();
 }
 
 }  // namespace tfdemo

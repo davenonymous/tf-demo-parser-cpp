@@ -20,16 +20,19 @@ your CMake build, or install it with vcpkg or Conan. This page shows each way an
 
 ## What you get
 
-The project builds three things:
+The project builds these:
 
 | Part | File | CMake target | pkg-config | Use it for |
 |---|---|---|---|---|
 | C++ library | `libtfdemo-cpp.a` (`tfdemo-cpp.lib` on Windows) | `tfdemo::tfdemo` | `tfdemo-cpp` | C++ programs. The full API. |
-| C API | `libtfdemo.so`, `libtfdemo.dylib`, `tfdemo.dll` | `tfdemo::tfdemo_c` | `tfdemo` | C programs and bindings to other languages. |
-| Tool | `tfdemo` (`tfdemo.exe`) | - | - | Reading demos from the shell, as JSON. |
+| libtfnet | `libtfnet-cpp.a` (`tfnet-cpp.lib`) | `tfdemo::tfnet` | `tfnet-cpp` | Live connections to servers ([cpp/network.md](cpp/network.md)). Optional, on by default. |
+| C API | `libtfdemo.so`, `libtfdemo.dylib`, `tfdemo.dll` | `tfdemo::tfdemo_c` | `tfdemo` | C programs and bindings to other languages; `tfnet.h` with libtfnet. |
+| Tools | `tfdemo`, `tfsourcetv` (`.exe`) | - | - | Reading demos from the shell, as JSON; watching a server's SourceTV ([tfsourcetv.md](tfsourcetv.md)). |
 
-The C++ library is static by default. The C API is always a shared library that exports only the
-`tfdemo_*` functions; its soname is the major version (`libtfdemo.so.1`).
+The C++ libraries are static by default. The C API is always a shared library that exports only the
+`tfdemo_*` functions, and the `tfnet_*` functions when it is built with libtfnet; its soname is the major
+version (`libtfdemo.so.1`). libtfnet uses the system's sockets (Winsock on Windows); a build without it
+(`TFDEMO_BUILD_NET=OFF`) has no network code at all.
 
 The names differ on purpose: `-ltfdemo` always means the C API, `-ltfdemo-cpp` the C++ library.
 
@@ -63,12 +66,16 @@ archive per platform:
 
 ```
 bin/tfdemo                          the tool
+bin/tfsourcetv                      the SourceTV spectator tool
 include/tfdemo.h                    the C API
+include/tfnet.h                     the C API of libtfnet
 include/tfdemo/*.hpp                the C++ API
+include/tfnet/*.hpp                 the C++ API of libtfnet
 lib/libtfdemo-cpp.a                 the C++ library
+lib/libtfnet-cpp.a                  libtfnet
 lib/libtfdemo.so*                   the C API (libtfdemo.dylib on macOS, bin/tfdemo.dll on Windows)
 lib/cmake/tfdemo/                   the CMake package, for find_package
-lib/pkgconfig/                      tfdemo-cpp.pc and tfdemo.pc
+lib/pkgconfig/                      tfdemo-cpp.pc, tfnet-cpp.pc and tfdemo.pc
 share/doc/tfdemo/                   the licenses
 ```
 
@@ -123,7 +130,12 @@ target_link_libraries(my_app PRIVATE tfdemo::tfdemo)
 Point CMake at the install with `-DCMAKE_PREFIX_PATH=/path/to/install`. The package version is compatible
 within a major version, so `find_package(tfdemo 1)` accepts every 1.x release.
 
-The target `tfdemo::tfdemo_c` exists only when the C API was built.
+The target `tfdemo::tfdemo_c` exists only when the C API was built. libtfnet is the component `net`:
+
+```cmake
+find_package(tfdemo 1 CONFIG REQUIRED COMPONENTS net)
+target_link_libraries(my_app PRIVATE tfdemo::tfnet)
+```
 
 ## pkg-config
 
@@ -133,6 +145,7 @@ The install has a `.pc` file for each library:
 export PKG_CONFIG_PATH=/path/to/install/lib/pkgconfig
 
 c++ -std=c++17 main.cpp $(pkg-config --cflags --libs tfdemo-cpp) -o my_app   # the C++ library
+c++ -std=c++17 net.cpp $(pkg-config --cflags --libs tfnet-cpp) -o my_net_app  # libtfnet (and the C++ library)
 cc main.c $(pkg-config --cflags --libs tfdemo) -o my_c_app                   # the C API
 ```
 
@@ -154,7 +167,8 @@ vcpkg install --overlay-ports=tf-demo-parser-cpp/ports tfdemo
 ```
 
 Then use `find_package(tfdemo 1 CONFIG REQUIRED)` with vcpkg's toolchain file. The port builds the C++
-library and the C API, not the tool.
+library, libtfnet and the C API, not the tools. libtfnet is the default feature `net`; `tfdemo[core]` leaves
+it out.
 
 ## Conan
 
@@ -172,10 +186,11 @@ Then require `tfdemo/1.1.0` in your own recipe. The recipe has these options:
 |---|---|---|
 | `shared` | `False` | Build the C++ library as a shared library. |
 | `c_api` | `True` | Build the C API. |
+| `net` | `True` | Build libtfnet (and its C API). |
 | `fPIC` | `True` | Position-independent code (not on Windows). |
 
-The package provides the CMake target `tfdemo::tfdemo` and the pkg-config name `tfdemo-cpp`, and with
-`c_api` on also `tfdemo::tfdemo_c` and `tfdemo`.
+The package provides the CMake target `tfdemo::tfdemo` and the pkg-config name `tfdemo-cpp`, with `net` on
+also `tfdemo::tfnet` and `tfnet-cpp`, and with `c_api` on `tfdemo::tfdemo_c` and `tfdemo`.
 
 ## Installing from source
 
@@ -199,7 +214,8 @@ These CMake options control what is built:
 | Option | Default | Effect |
 |---|---|---|
 | `TFDEMO_BUILD_C_API` | `ON` | Build the C API shared library. |
-| `TFDEMO_BUILD_TOOLS` | `ON` at top level, else `OFF` | Build the `tfdemo` tool. |
+| `TFDEMO_BUILD_NET` | `ON` | Build libtfnet, its C API and the `tfsourcetv` tool. |
+| `TFDEMO_BUILD_TOOLS` | `ON` at top level, else `OFF` | Build the `tfdemo` tool (and `tfsourcetv` with libtfnet). |
 | `TFDEMO_BUILD_TESTS` | `ON` at top level, else `OFF` | Build the tests. |
 | `TFDEMO_BUILD_FUZZERS` | `OFF` | Build the libFuzzer targets (Clang only). |
 | `TFDEMO_INSTALL` | `ON` at top level, else `OFF` | Generate the install rules. |

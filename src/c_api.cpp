@@ -29,162 +29,14 @@
 #include "tfdemo/splice.hpp"
 #include "tfdemo/writer.hpp"
 
+#include "c_api_internal.hpp"
+
 using namespace tfdemo;
+using namespace tfdemo::capi;
 
-// The analysers a parser runs with the summary option.
-struct ParserSummary {
-	MatchAnalyser match;
-	DirectHitAnalyser direct_hits;
-};
-
-// The type and tick of a frame the parser handled; type -1 before the first.
-struct FrameSeen {
-	std::int32_t type = -1;
-	DemoTick tick = 0;
-};
-
-// The callback tfdemo_set_on_message set, for every later step.
-struct MessageCallback {
-	void (*fn)(
-		void *user_data, const tfdemo_parser *parser, int32_t type, size_t bit_offset, size_t bit_length) = nullptr;
-	void *user_data = nullptr;
-};
-
-struct tfdemo_parser {
-	DemoParser parser;
-	// Storage for strings handed out by the player lookups.
-	std::string player_name;
-	std::string player_steam_id;
-	// Only with the summary option.
-	std::unique_ptr<ParserSummary> summary;
-	FrameSeen last_frame;
-	MessageCallback on_message;
-};
-
-struct tfdemo_game_state {
-	GameState state;
-};
-
-// The message being built and the classes it is built for, shared with
-// the parser that had them.
-struct tfdemo_encoder {
-	std::shared_ptr<const SendTableRegistry> classes;
-	int protocol;  // the parser's network protocol, which the messages are written for
-	std::variant<std::monostate, PacketEntitiesBuilder, TempEntitiesBuilder> message;
-};
-
-// A copy of a parser's entities, with the parser's classes.
-struct tfdemo_state {
-	EntitySnapshot snapshot;
-};
-
-// A user message as the C API sees it: the decoded message and what the C
-// accessors need to keep alive while the callback runs.
-struct tfdemo_user_message {
-	const UserMessage *message;
-	std::vector<std::uint8_t> bytes;
-	ChatLine chat;  // the last chat line tfdemo_user_message_chat filled in
-};
+thread_local std::string tfdemo::capi::g_last_error;
 
 namespace {
-
-thread_local std::string g_last_error;
-
-// What to_string(MessageType) gives for a number that is no message type.
-constexpr const char *kUnknownMessageType = "Unknown";
-
-static_assert(TFDEMO_FRAME_SIGNON == static_cast<int>(PacketType::Signon) &&
-		TFDEMO_FRAME_PACKET == static_cast<int>(PacketType::Packet) &&
-		TFDEMO_FRAME_SYNC_TICK == static_cast<int>(PacketType::SyncTick) &&
-		TFDEMO_FRAME_CONSOLE_CMD == static_cast<int>(PacketType::ConsoleCmd) &&
-		TFDEMO_FRAME_USER_CMD == static_cast<int>(PacketType::UserCmd) &&
-		TFDEMO_FRAME_DATA_TABLES == static_cast<int>(PacketType::DataTables) &&
-		TFDEMO_FRAME_STOP == static_cast<int>(PacketType::Stop) &&
-		TFDEMO_FRAME_STRING_TABLES == static_cast<int>(PacketType::StringTables),
-	"tfdemo_frame_type has the numbers of PacketType");
-static_assert(TFDEMO_MAX_ENTITIES == kMaxEdicts, "TFDEMO_MAX_ENTITIES is the engine's MAX_EDICTS");
-
-// A wrong argument found inside a guarded body: TFDEMO_ERROR_ARGUMENT.
-class ArgumentError : public std::runtime_error {
-public:
-	using std::runtime_error::runtime_error;
-};
-
-[[noreturn]] void argument_error(const std::string &message) { throw ArgumentError(message); }
-
-tfdemo_status status_of(ErrorKind kind) {
-	switch (kind) {
-	case ErrorKind::Io: return TFDEMO_ERROR_IO;
-	case ErrorKind::Truncated: return TFDEMO_ERROR_TRUNCATED;
-	case ErrorKind::Malformed: return TFDEMO_ERROR_MALFORMED;
-	case ErrorKind::Unsupported: return TFDEMO_ERROR_UNSUPPORTED;
-	case ErrorKind::State: return TFDEMO_ERROR_STATE;
-	}
-	return TFDEMO_ERROR_INTERNAL;
-}
-
-tfdemo_status failed(tfdemo_status status, const char *message) noexcept {
-	try {
-		g_last_error = message;
-	} catch (...) {
-		g_last_error.clear();
-	}
-	return status;
-}
-
-tfdemo_status failed(tfdemo_status status, const std::string &message) noexcept {
-	return failed(status, message.c_str());
-}
-
-// What a function returns through an out pointer, cleared before anything
-// can fail: a handle becomes NULL, a struct (with its padding) or number
-// zero. A caller then never reads a value of an earlier call after a failure.
-template <typename T>
-void clear_out(T *out) noexcept {
-	static_assert(std::is_trivially_copyable_v<T>, "an out value of the C API");
-	if (!out) {
-		return;
-	}
-	if constexpr (std::is_pointer_v<T>) {
-		*out = nullptr;
-	} else {
-		std::memset(out, 0, sizeof(T));
-	}
-}
-
-// Runs `body`, turning every exception into a status and a message. The
-// last error is cleared first, so a message a helper of the body sets with
-// failed() stays.
-template <typename Body>
-tfdemo_status guarded(Body &&body) {
-	try {
-		g_last_error.clear();
-		body();
-		return TFDEMO_OK;
-	} catch (const ParseError &error) {
-		return failed(status_of(error.kind()), error.what());
-	} catch (const ArgumentError &error) {
-		return failed(TFDEMO_ERROR_ARGUMENT, error.what());
-	} catch (const std::bad_alloc &) {
-		return failed(TFDEMO_ERROR_INTERNAL, "out of memory");
-	} catch (const std::exception &error) {
-		return failed(TFDEMO_ERROR_INTERNAL, error.what());
-	} catch (...) {
-		return failed(TFDEMO_ERROR_INTERNAL, "unknown error");
-	}
-}
-
-// Runs `body`, which returns a status of its own (a fill helper's), guarded.
-template <typename Body>
-tfdemo_status guarded_status(Body &&body) {
-	tfdemo_status status = TFDEMO_OK;
-	const tfdemo_status guard = guarded([&] { status = body(); });
-	return guard != TFDEMO_OK ? guard : status;
-}
-
-const Entity *entity_of(const tfdemo_entity *entity) { return reinterpret_cast<const Entity *>(entity); }
-const TempEntity *temp_entity_of(const tfdemo_temp_entity *temp) { return reinterpret_cast<const TempEntity *>(temp); }
-const GameEvent *event_of(const tfdemo_game_event *event) { return reinterpret_cast<const GameEvent *>(event); }
 
 ParseOptions options_of(const tfdemo_options *options) {
 	ParseOptions parse;
@@ -194,47 +46,6 @@ ParseOptions options_of(const tfdemo_options *options) {
 		parse.sounds = options->sounds != 0;
 	}
 	return parse;
-}
-
-tfdemo_status fill_value(const PropValue &value, tfdemo_prop_value *out) {
-	if (!out) {
-		return failed(TFDEMO_ERROR_ARGUMENT, "no value to fill");
-	}
-	*out = tfdemo_prop_value{};
-	struct Filler {
-		tfdemo_prop_value &out;
-		void operator()(std::monostate) const { out.type = TFDEMO_PROP_UNSET; }
-		void operator()(std::int64_t v) const {
-			out.type = TFDEMO_PROP_INT;
-			out.int_value = v;
-		}
-		void operator()(float v) const {
-			out.type = TFDEMO_PROP_FLOAT;
-			out.float_value = v;
-		}
-		void operator()(const Vector &v) const {
-			out.type = TFDEMO_PROP_VECTOR;
-			out.vector[0] = v.x;
-			out.vector[1] = v.y;
-			out.vector[2] = v.z;
-		}
-		void operator()(const VectorXY &v) const {
-			out.type = TFDEMO_PROP_VECTOR_XY;
-			out.vector[0] = v.x;
-			out.vector[1] = v.y;
-		}
-		void operator()(const std::string &v) const {
-			out.type = TFDEMO_PROP_STRING;
-			out.string_value = v.c_str();
-			out.string_length = v.size();
-		}
-		void operator()(const PropArray &v) const {
-			out.type = TFDEMO_PROP_ARRAY;
-			out.array_length = v.size();
-		}
-	};
-	std::visit(Filler{*out}, value.value);
-	return TFDEMO_OK;
 }
 
 tfdemo_status fill_prop(const PropValues &props, std::int32_t prop, tfdemo_prop_value *out) {
@@ -266,7 +77,7 @@ tfdemo_status fill_found(const PropValue *value, const char *name, tfdemo_prop_v
 }
 
 const ServerClass *class_of(const tfdemo_parser *parser, std::int32_t class_id) {
-	const auto &classes = parser->parser.state().send_tables().classes();
+	const auto &classes = parser->state().send_tables().classes();
 	if (class_id < 0 || static_cast<std::size_t>(class_id) >= classes.size()) {
 		return nullptr;
 	}
@@ -274,7 +85,7 @@ const ServerClass *class_of(const tfdemo_parser *parser, std::int32_t class_id) 
 }
 
 const StringTable *table_of(const tfdemo_parser *parser, std::int32_t table_id) {
-	const StringTableRegistry &tables = parser->parser.state().string_tables();
+	const StringTableRegistry &tables = parser->state().string_tables();
 	if (table_id < 0 || table_id >= tables.count()) {
 		return nullptr;
 	}
@@ -396,8 +207,12 @@ void fill_chat_line(const ChatLine &line, tfdemo_chat *out) noexcept;
 
 tfdemo_parser *new_parser(DemoFile demo, const tfdemo_options *options) {
 	const bool wants_summary = options && options->summary != 0;
-	return new tfdemo_parser{DemoParser(std::move(demo), options_of(options)), {}, {},
-		wants_summary ? std::make_unique<ParserSummary>() : nullptr, {}, {}};
+	auto parser = std::make_unique<tfdemo_parser>();
+	parser->parser.emplace(std::move(demo), options_of(options));
+	if (wants_summary) {
+		parser->summary = std::make_unique<ParserSummary>();
+	}
+	return parser.release();
 }
 
 // The summary's analysers (when the parser has them), then the callbacks,
@@ -415,9 +230,12 @@ HandlerList handlers_of(tfdemo_parser &parser, DemoHandler &callbacks) {
 // Handles the next frame; when that fails, the last frame is the one
 // handled completely before it again.
 bool step_frame(tfdemo_parser &parser, DemoHandler &handlers) {
+	if (!parser.parser) {
+		fail(ErrorKind::State, "a connection's state is not stepped: poll the connection");
+	}
 	const FrameSeen before = parser.last_frame;
 	try {
-		return parser.parser.step(handlers);
+		return parser.parser->step(handlers);
 	} catch (...) {
 		parser.last_frame = before;
 		throw;
@@ -513,7 +331,7 @@ tfdemo_status tfdemo_open_memory(const void *data, size_t size, const tfdemo_opt
 void tfdemo_free(tfdemo_parser *parser) { delete parser; }
 
 tfdemo_header tfdemo_get_header(const tfdemo_parser *parser) {
-	const DemoHeader &h = parser->parser.state().header();
+	const DemoHeader &h = parser->state().header();
 	return tfdemo_header{h.stamp.c_str(), h.demo_protocol, h.network_protocol, h.server_name.c_str(),
 		h.client_name.c_str(), h.map_name.c_str(), h.game_directory.c_str(), h.playback_time, h.playback_ticks,
 		h.playback_frames, h.signon_length};
@@ -546,11 +364,13 @@ tfdemo_status tfdemo_run(tfdemo_parser *parser, const tfdemo_callbacks *callback
 	});
 }
 
-int32_t tfdemo_demo_tick(const tfdemo_parser *parser) { return parser->parser.state().demo_tick(); }
-int32_t tfdemo_server_tick(const tfdemo_parser *parser) { return parser->parser.state().server_tick(); }
-float tfdemo_tick_interval(const tfdemo_parser *parser) { return parser->parser.state().tick_interval(); }
-int tfdemo_is_paused(const tfdemo_parser *parser) { return parser->parser.state().paused() ? 1 : 0; }
-int tfdemo_ended_with_stop(const tfdemo_parser *parser) { return parser->parser.ended_with_stop() ? 1 : 0; }
+int32_t tfdemo_demo_tick(const tfdemo_parser *parser) { return parser->state().demo_tick(); }
+int32_t tfdemo_server_tick(const tfdemo_parser *parser) { return parser->state().server_tick(); }
+float tfdemo_tick_interval(const tfdemo_parser *parser) { return parser->state().tick_interval(); }
+int tfdemo_is_paused(const tfdemo_parser *parser) { return parser->state().paused() ? 1 : 0; }
+int tfdemo_ended_with_stop(const tfdemo_parser *parser) {
+	return parser->parser && parser->parser->ended_with_stop() ? 1 : 0;
+}
 
 int32_t tfdemo_last_frame_type(const tfdemo_parser *parser) { return parser->last_frame.type; }
 int32_t tfdemo_last_frame_tick(const tfdemo_parser *parser) { return parser->last_frame.tick; }
@@ -582,7 +402,7 @@ const char *tfdemo_message_type_name(int32_t type) {
 }
 
 tfdemo_server_info tfdemo_get_server_info(const tfdemo_parser *parser) {
-	const std::optional<ServerInfoMessage> &info = parser->parser.state().server_info();
+	const std::optional<ServerInfoMessage> &info = parser->state().server_info();
 	if (!info) {
 		return tfdemo_server_info{};
 	}
@@ -592,13 +412,13 @@ tfdemo_server_info tfdemo_get_server_info(const tfdemo_parser *parser) {
 }
 
 tfdemo_diagnostics tfdemo_get_diagnostics(const tfdemo_parser *parser) {
-	const Diagnostics &d = parser->parser.state().diagnostics();
+	const Diagnostics &d = parser->state().diagnostics();
 	return tfdemo_diagnostics{
 		d.older_frame_deltas, d.unknown_snapshot_tables, d.undecodable_user_messages, d.dropped_sound_messages};
 }
 
 int32_t tfdemo_class_count(const tfdemo_parser *parser) {
-	return static_cast<int32_t>(parser->parser.state().send_tables().classes().size());
+	return static_cast<int32_t>(parser->state().send_tables().classes().size());
 }
 
 const char *tfdemo_class_name(const tfdemo_parser *parser, int32_t class_id) {
@@ -610,7 +430,7 @@ int32_t tfdemo_class_find(const tfdemo_parser *parser, const char *class_name) {
 	if (!class_name) {
 		return -1;
 	}
-	const ServerClass *server_class = parser->parser.state().send_tables().find_class(class_name);
+	const ServerClass *server_class = parser->state().send_tables().find_class(class_name);
 	return server_class ? server_class->id : -1;
 }
 
@@ -650,7 +470,7 @@ int32_t tfdemo_class_find_prop(const tfdemo_parser *parser, int32_t class_id, co
 }
 
 const tfdemo_entity *tfdemo_get_entity(const tfdemo_parser *parser, int32_t index) {
-	return reinterpret_cast<const tfdemo_entity *>(parser->parser.state().entity(index));
+	return reinterpret_cast<const tfdemo_entity *>(parser->state().entity(index));
 }
 
 int32_t tfdemo_entity_index(const tfdemo_entity *entity) { return entity_of(entity)->index; }
@@ -813,18 +633,9 @@ tfdemo_status tfdemo_user_message_chat(const tfdemo_user_message *message, tfdem
 
 namespace {
 
-const char *kind_text(const ChatLine &line) {
-	switch (line.kind) {
-	case ChatLine::Kind::Chat: return line.token.c_str();
-	case ChatLine::Kind::Plain: return "plain";
-	case ChatLine::Kind::Notice: return "notice";
-	}
-	return "";
-}
-
 void fill_chat_line(const ChatLine &line, tfdemo_chat *out) noexcept {
 	out->client = line.client;
-	out->kind = kind_text(line);
+	out->kind = chat_kind_text(line);
 	out->sender = line.sender.c_str();
 	out->text = line.text.c_str();
 }
@@ -844,9 +655,7 @@ tfdemo_status fill_chat(const tfdemo_user_message *message, tfdemo_chat *out) {
 
 extern "C" {
 
-int32_t tfdemo_string_table_count(const tfdemo_parser *parser) {
-	return parser->parser.state().string_tables().count();
-}
+int32_t tfdemo_string_table_count(const tfdemo_parser *parser) { return parser->state().string_tables().count(); }
 
 const char *tfdemo_string_table_name(const tfdemo_parser *parser, int32_t table_id) {
 	const StringTable *table = table_of(parser, table_id);
@@ -857,7 +666,7 @@ int32_t tfdemo_string_table_find(const tfdemo_parser *parser, const char *name) 
 	if (!name) {
 		return -1;
 	}
-	return parser->parser.state().string_tables().id_of(name).value_or(-1);
+	return parser->state().string_tables().id_of(name).value_or(-1);
 }
 
 int32_t tfdemo_string_table_size(const tfdemo_parser *parser, int32_t table_id) {
@@ -890,7 +699,7 @@ tfdemo_status tfdemo_player_by_entity(const tfdemo_parser *parser, int32_t entit
 	}
 	auto *mutable_parser = const_cast<tfdemo_parser *>(parser);
 	return guarded_status(
-		[&] { return fill_player(mutable_parser, parser->parser.state().player_by_entity(entity_index), out); });
+		[&] { return fill_player(mutable_parser, parser->state().player_by_entity(entity_index), out); });
 }
 
 tfdemo_status tfdemo_player_by_user_id(const tfdemo_parser *parser, int32_t user_id, tfdemo_player_info *out) {
@@ -899,8 +708,7 @@ tfdemo_status tfdemo_player_by_user_id(const tfdemo_parser *parser, int32_t user
 		return failed(TFDEMO_ERROR_ARGUMENT, "parser and out are required");
 	}
 	auto *mutable_parser = const_cast<tfdemo_parser *>(parser);
-	return guarded_status(
-		[&] { return fill_player(mutable_parser, parser->parser.state().player_by_user_id(user_id), out); });
+	return guarded_status([&] { return fill_player(mutable_parser, parser->state().player_by_user_id(user_id), out); });
 }
 
 tfdemo_status tfdemo_read_game_state(const tfdemo_parser *parser, tfdemo_game_state **out) {
@@ -908,7 +716,7 @@ tfdemo_status tfdemo_read_game_state(const tfdemo_parser *parser, tfdemo_game_st
 	if (!parser || !out) {
 		return failed(TFDEMO_ERROR_ARGUMENT, "parser and out are required");
 	}
-	return guarded([&] { *out = new tfdemo_game_state{read_game_state(parser->parser.state())}; });
+	return guarded([&] { *out = new tfdemo_game_state{read_game_state(parser->state())}; });
 }
 
 void tfdemo_game_state_free(tfdemo_game_state *state) { delete state; }
@@ -1202,7 +1010,7 @@ tfdemo_buffer *buffer_of(const std::vector<std::uint8_t> &bytes, std::size_t bit
 tfdemo_buffer *buffer_of(const BitWriter &writer) { return buffer_of(writer.bytes(), writer.bit_count()); }
 
 const std::shared_ptr<const SendTableRegistry> &loaded_classes(const tfdemo_parser *parser) {
-	const std::shared_ptr<const SendTableRegistry> &classes = parser->parser.state().shared_send_tables();
+	const std::shared_ptr<const SendTableRegistry> &classes = parser->state().shared_send_tables();
 	if (!classes->loaded()) {
 		fail(ErrorKind::State, "the parser knows no server classes yet");
 	}
@@ -1414,7 +1222,7 @@ tfdemo_encoder *tfdemo_encoder_new(const tfdemo_parser *parser) {
 		return nullptr;
 	}
 	tfdemo_encoder *encoder = nullptr;
-	guarded([&] { encoder = new tfdemo_encoder{loaded_classes(parser), parser->parser.state().protocol(), {}}; });
+	guarded([&] { encoder = new tfdemo_encoder{loaded_classes(parser), parser->state().protocol(), {}}; });
 	return encoder;
 }
 
@@ -1525,7 +1333,7 @@ tfdemo_state *tfdemo_state_copy(const tfdemo_parser *parser) {
 	tfdemo_state *copy = nullptr;
 	guarded([&] {
 		loaded_classes(parser);
-		copy = new tfdemo_state{snapshot_entities(parser->parser.state())};
+		copy = new tfdemo_state{snapshot_entities(parser->state())};
 	});
 	return copy;
 }
@@ -1585,7 +1393,7 @@ tfdemo_status tfdemo_encoder_diff(tfdemo_encoder *encoder, const tfdemo_parser *
 		return failed(TFDEMO_ERROR_ARGUMENT, "encoder, parser, state and out are required");
 	}
 	return guarded([&] {
-		const ParserState &client = parser->parser.state();
+		const ParserState &client = parser->state();
 		if (encoder->classes != client.shared_send_tables() && !encoder->classes->same_classes(client.send_tables())) {
 			fail(ErrorKind::State, "the encoder was made for other server classes than the parser has now");
 		}

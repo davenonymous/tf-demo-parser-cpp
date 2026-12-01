@@ -1,7 +1,7 @@
 # Development
 
 This page is for working on libtfdemo itself: the layout of the repository, the builds, the tests, the test
-data, the fuzzers and the differential tests against tf-demo-parser. [CONTRIBUTING.md](../CONTRIBUTING.md)
+data, the fuzzers, the differential tests against tf-demo-parser and the end-to-end test against a server. [CONTRIBUTING.md](../CONTRIBUTING.md)
 has the conventions and the release process.
 
 ## Contents
@@ -12,6 +12,7 @@ has the conventions and the release process.
 - [Test data](#test-data)
 - [Fuzzing](#fuzzing)
 - [Differential tests against tf-demo-parser](#differential-tests-against-tf-demo-parser)
+- [End-to-end test against a server](#end-to-end-test-against-a-server)
 - [Consumer builds](#consumer-builds)
 - [Continuous integration](#continuous-integration)
 
@@ -21,9 +22,13 @@ has the conventions and the release process.
 |---|---|
 | `include/tfdemo/` | The C++ API, one header per part. `parser.hpp` is the entry point; `version.hpp` holds the version, the only place it is written. |
 | `include/tfdemo.h` | The C API. |
-| `src/` | The library. `c_api.cpp` is the C API; every other file belongs to the C++ library. Headers in `src/` are internal. |
-| `tools/tfdemo/` | The `tfdemo` tool and its small JSON reader and writer. |
+| `include/tfnet/`, `include/tfnet.h` | libtfnet's C++ API and C API. |
+| `src/` | The library. `c_api.cpp` is the C API, sharing its internals with libtfnet's in `c_api_internal.hpp`; every other file belongs to the C++ library. Headers in `src/` are internal. |
+| `src/net/` | libtfnet: the channel, the connection, the sockets (`socket.cpp`, POSIX and Winsock) and its C API (`c_api.cpp`, built into the C library). |
+| `tools/common/` | The small JSON reader and writer and the JSON of values that both tools share. |
+| `tools/tfdemo/`, `tools/tfsourcetv/` | The tools. |
 | `tests/` | The unit tests (`*_tests.cpp`), the C API test (`c_api_test.c`) and the schema check (`check_schemas.py`). |
+| `tests/e2e/` | The end-to-end test against a TF2 server in Docker (`run.sh`, `e2e.py`, `player_check.cpp`). |
 | `tests/data/` | The committed test demo and the description of all test data. |
 | `tests/consumer/` | A project that uses the library as a consumer would, for CI. |
 | `tests/differential/` | The comparison with tf-demo-parser. |
@@ -73,7 +78,9 @@ tests:
 flattening, property decoding and encoding, string tables, messages, game events, user messages, frames, the
 encoders, the anonymizer's text handling and its account ids after a second DataTables frame. Most are built
 from hand-made input: bits (`tests/bitwriter.hpp`) and small made-up demos with a class, the instance baseline
-and userinfo tables and an entering entity (`tests/synthetic.hpp`). Among them: a frame or message that the
+and userinfo tables and an entering entity (`tests/synthetic.hpp`), and netchan packets that
+`write_netchan_packet` does not write: without a challenge, cut short, or with reliable data written bit by
+bit (`tests/forged_packets.hpp`). Among them: a frame or message that the
 engine never writes but reads (bytes after a console command's NUL, a decal coordinate sent although it is
 zero, an overlong length varint, ...) re-encodes to the same bytes.
 
@@ -102,7 +109,17 @@ build/dev/tests/tfdemo_tests decodes_bit_coord
 ### c_api
 
 `tfdemo_c_test` tests the C API from C. With a demo, it parses the first one through the callbacks and reads
-the game state, the summary, the encoder and the splice.
+the game state, the summary, the encoder and the splice. With libtfnet it also checks `tfnet.h`'s options,
+arguments and a connection to a port nothing answers on, and with a demo the subscriptions of a connection to
+the made-up server of `tests/fake_server.hpp` (through `tests/c_api_fake_server.cpp`, the C++ part of the C
+test).
+
+The unit tests of libtfnet run two channels against each other over a simulated link that loses packets
+(`channel_tests.cpp`), and connections against a made-up server on 127.0.0.1 (`connection_tests.cpp` with
+`tests/fake_server.hpp`): it answers the handshake on a thread of its own, then sends the signon, game events,
+menus, a disconnect or nothing with the server side of a `tfnet::Channel`, and reads what the client answers.
+Its send tables are a made-up class, so these tests need no demo. What needs a real server, such as SourceTV's
+own signon data, a level change and a player in a match, is the end-to-end test's.
 
 ### schemas
 
@@ -144,6 +161,7 @@ untrusted demos through the tool and the C API, not only the parser:
 |---|---|---|
 | `demo_fuzzer` | Any bytes, as a demo. | A parse with everything decoded, `MatchAnalyser` and `DirectHitAnalyser`, `read_game_state` every 16 frames, then `reencode_demo`, `anonymize_demo` and `splice_entity_poses` with one fixed pose. |
 | `messages_fuzzer` | Any bits, as the net messages of a frame (network protocol 24). | Each message is written, read back and written again; both writes must be the same bits. |
+| `netchan_fuzzer` | Any bytes, as a datagram of a live connection. | The datagram's reader (connectionless, split part, compressed, netchan packet with a `NetchanReceiver`), then the client messages of its transfers and messages; each connectionless packet and client message is written, read back and written again. |
 
 A `ParseError` is the expected answer to bad input, from each of them. A crash, a sanitizer report or any
 other exception is a finding. So is a message whose write does not read back, or reads back as something that
@@ -159,6 +177,7 @@ cmake --preset fuzz && cmake --build --preset fuzz
 python3 fuzz/make_corpus.py tests/data/client-start.dem corpus
 build/fuzz/fuzz/demo_fuzzer corpus/demo
 build/fuzz/fuzz/messages_fuzzer corpus/messages
+build/fuzz/fuzz/netchan_fuzzer
 ```
 
 Without `-max_len`, libFuzzer takes the size of the largest seed (about 340 KB here) as the longest input.
@@ -192,6 +211,27 @@ python3 tests/differential/compare_entities.py build/release/tfdemo \
 On the test match the summaries are the same, and every entity property agrees except those of repeated
 tables; tf-demo-parser reports about 11,500 fewer properties per tick because of them.
 
+## End-to-end test against a server
+
+libtfnet and tfsourcetv are tested against a real server: `tests/e2e/run.sh <build dir>` starts the public
+`ghcr.io/melkortf/tf2-sourcemod/i386` image in Docker on the host network (SourceTV on, `sv_lan 1`, no
+hibernation), and `tests/e2e/e2e.py` drives it over RCON with a bot match. It records a demo for the send
+tables, then checks a spectator session (signon, frames with the selected entities, events, the answer to a
+console command, a dump, statistics, the schema of every line), commands on stdin and its end, `--document`,
+a refused connection, a player that joins and walks (`tfnet_player_check`), a long session, and a level
+change during a session. It takes about seven minutes and needs Docker, Python 3 (with `jsonschema` for the
+schema checks) and a build with `tfsourcetv` and `tfnet_player_check`:
+
+```sh
+cmake --preset release -DTFDEMO_TEST_DATA=OFF
+cmake --build build/release --target tfsourcetv tfnet_player_check
+tests/e2e/run.sh build/release
+```
+
+The server uses ports 27015 to 27020 and 26900 (`TF2_PORT` moves the first five); another server on the host
+network that holds them stops it from starting. `TF2_IMAGE` picks another image, `E2E_LONG_SECONDS` the length
+of the long session. The server's log is kept in a temporary directory, which the script names.
+
 ## Consumer builds
 
 `tests/consumer/` is a small project that uses the library as a consumer would. By default it finds an
@@ -211,7 +251,8 @@ through Conan (`conan create .`, whose `test_package/` builds the same sources).
 | Sanitizers | The `sanitize` preset. |
 | Fuzz | Each fuzzer for 60 seconds on the seed corpus of `client-start.dem`; findings are kept as an artifact. |
 | Differential | The comparison with tf-demo-parser at demo ticks 2000, 60000 and 110000. |
-| Consumers | `find_package`, FetchContent, pkg-config, vcpkg and Conan. |
+| Consumers | `find_package`, FetchContent, pkg-config, vcpkg and Conan, each with libtfnet. |
+| End-to-end | Only for a `v*` tag and on demand: `tests/e2e/run.sh` against a TF2 server in Docker. |
 | Release | Only for a `v*` tag, after every other job passed. See [CONTRIBUTING.md](../CONTRIBUTING.md#releases). |
 
 The test data is cached between runs, under a key made of its SHA-256, so that new test data is downloaded

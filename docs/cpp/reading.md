@@ -72,7 +72,7 @@ Everything is in namespace `tfdemo`. Include what you use:
 
 | Header | Contents |
 |---|---|
-| `tfdemo/parser.hpp` | `DemoParser`, `DemoHandler`, `HandlerList`, `ParserState`, `ParseOptions`, `PlayerInfo`. Includes the headers of the next three rows. |
+| `tfdemo/parser.hpp` | `DemoParser`, `DemoHandler`, `HandlerList`, `ParserState`, `ParseOptions`, `PlayerInfo`, and `MessageProcessor` for messages that come from no demo ([network.md](network.md#messages-from-anywhere-messageprocessor)). Includes the headers of the next three rows. |
 | `tfdemo/demo.hpp` | `DemoFile`, `DemoHeader`, `Packet` and the frame types. |
 | `tfdemo/entity.hpp`, `tfdemo/prop.hpp`, `tfdemo/sendtable.hpp` | Entities, property values, server classes. See [entities.md](entities.md). |
 | `tfdemo/gameevent.hpp`, `tfdemo/usermessage.hpp`, `tfdemo/sound.hpp`, `tfdemo/stringtable.hpp`, `tfdemo/messages.hpp`, `tfdemo/keyvalues.hpp` | Events, user messages, sounds, string tables, net messages. See [events-and-messages.md](events-and-messages.md). |
@@ -82,6 +82,8 @@ Everything is in namespace `tfdemo`. Include what you use:
 | `tfdemo/error.hpp` | `ParseError` and `ErrorKind`. |
 | `tfdemo/types.hpp` | `Vector`, `VectorXY`, `DemoTick`, `ServerTick` and the engine limits. |
 | `tfdemo/version.hpp` | The version macros. |
+| `tfdemo/netchan.hpp`, `tfdemo/connectionless.hpp`, `tfdemo/client_messages.hpp` | The protocol encoding of live traffic. See [network.md](network.md). |
+| `tfnet/connection.hpp`, `tfnet/channel.hpp`, `tfnet/error.hpp` | libtfnet, in namespace `tfnet`. See [network.md](network.md). |
 
 The headers document every type and function. These pages show how the parts fit together.
 

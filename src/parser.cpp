@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "protocol.hpp"
+
 namespace tfdemo {
 
 namespace {
@@ -184,8 +186,9 @@ void HandlerList::on_end(const ParserState &s) {
 		h->on_end(s);
 }
 
-DemoParser::DemoParser(DemoFile demo, ParseOptions options) : demo_(std::move(demo)), options_(std::move(options)) {
-	state_.header_ = demo_.header();
+MessageProcessor::MessageProcessor(DemoHeader header, ParseOptions options, ClassSource class_source)
+	: options_(std::move(options)), class_source_(class_source) {
+	state_.header_ = std::move(header);
 	state_.user_message_names_ = options_.user_message_names;
 	if (!state_.user_message_names_) {
 		state_.user_message_names_ = std::shared_ptr<const UserMessageNames>(
@@ -196,19 +199,16 @@ DemoParser::DemoParser(DemoFile demo, ParseOptions options) : demo_(std::move(de
 	state_.decodes_entities_ = options_.entities;
 }
 
-void DemoParser::run(DemoHandler &handler) {
-	while (step(handler)) {
-	}
-}
-
-bool DemoParser::step(DemoHandler &handler) {
+// Runs one public call: after a failure the state is half applied, so the
+// first failure's message is kept and every later call refuses to go on.
+template <typename Work>
+void MessageProcessor::guarded(Work &&work) {
 	if (failure_) {
-		fail(ErrorKind::State, "the parse failed before: " + *failure_);
+		fail(ErrorKind::State, "the message processing failed before: " + *failure_);
 	}
 	try {
-		return step_frame(handler);
+		work();
 	} catch (const std::exception &error) {
-		// The state is half applied now; nothing may go on from it.
 		failure_ = error.what();
 		throw;
 	} catch (...) {
@@ -217,62 +217,32 @@ bool DemoParser::step(DemoHandler &handler) {
 	}
 }
 
-bool DemoParser::step_frame(DemoHandler &handler) {
-	if (finished_) {
-		return false;
-	}
-	if (!started_) {
-		started_ = true;
-		handler.on_header(state_);
-	}
-	std::optional<Packet> packet = demo_.next();
-	if (!packet) {
-		finished_ = true;
-		handler.on_end(state_);
-		return false;
-	}
-	// The signon frames carry the server's tick count at the start of the
-	// recording; demo ticks count from 0 with the SyncTick frame.
-	in_signon_ = in_signon_ && packet->type != PacketType::SyncTick && packet->type != PacketType::Packet;
-	state_.demo_tick_ = in_signon_ ? 0 : packet->tick;
-	handler.on_packet(state_, *packet);
-	handle_packet(handler, *packet);
-	if (packet->type == PacketType::Stop) {
-		finished_ = true;
-		ended_with_stop_ = true;
-		handler.on_end(state_);
-		return false;
-	}
-	return true;
+void MessageProcessor::process_messages(DemoHandler &handler, BitStream messages) {
+	guarded([&] {
+		while (messages.bits_left() >= kMessageTypeBits) {
+			const std::size_t begin = messages.position();
+			const MessageType type = read_message_type(messages);
+			const Message message = read_message(type, messages, state_.protocol());
+			handler.on_message(state_, message, MessageSpan{begin, messages.position()});
+			apply_message(handler, message);
+		}
+	});
 }
 
-void DemoParser::handle_packet(DemoHandler &handler, const Packet &packet) {
-	if (const auto *messages = std::get_if<MessagePacket>(&packet.body)) {
-		handle_messages(handler, *messages);
-	} else if (const auto *tables = std::get_if<DataTablesPacket>(&packet.body)) {
-		handle_data_tables(handler, tables->data);
-	} else if (const auto *snapshot = std::get_if<StringTablesPacket>(&packet.body)) {
-		handle_string_tables_snapshot(handler, snapshot->data);
-	}
+void MessageProcessor::process_message(DemoHandler &handler, const Message &message) {
+	guarded([&] { apply_message(handler, message); });
 }
 
-void DemoParser::handle_messages(DemoHandler &handler, const MessagePacket &packet) {
-	BitStream data = packet.data;
-	while (data.bits_left() >= kMessageTypeBits) {
-		const std::size_t begin = data.position();
-		const MessageType type = read_message_type(data);
-		const Message message = read_message(type, data, state_.protocol());
-		handler.on_message(state_, message, MessageSpan{begin, data.position()});
-		handle_message(handler, message);
-	}
-}
-
-void DemoParser::handle_message(DemoHandler &handler, const Message &message) {
+void MessageProcessor::apply_message(DemoHandler &handler, const Message &message) {
 	if (const auto *tick = std::get_if<NetTickMessage>(&message)) {
 		state_.server_tick_ = tick->tick;
 		handler.on_tick(state_);
 	} else if (const auto *info = std::get_if<ServerInfoMessage>(&message)) {
-		state_.server_info_ = *info;
+		handle_server_info(*info);
+	} else if (const auto *table = std::get_if<SendTableMessage>(&message)) {
+		handle_send_table(*table);
+	} else if (const auto *classes = std::get_if<ClassInfoMessage>(&message)) {
+		handle_class_info(handler, *classes);
 	} else if (const auto *pause = std::get_if<SetPauseMessage>(&message)) {
 		state_.paused_ = pause->paused;
 	} else if (const auto *timed = std::get_if<SetPauseTimedMessage>(&message)) {
@@ -304,7 +274,73 @@ void DemoParser::handle_message(DemoHandler &handler, const Message &message) {
 	}
 }
 
-void DemoParser::handle_data_tables(DemoHandler &handler, BitStream data) {
+void MessageProcessor::handle_server_info(const ServerInfoMessage &message) {
+	// A second server info starts another map on the same connection (a
+	// level change): what the client knew of the last one is gone, only the
+	// send tables stay.
+	if (state_.server_info_) {
+		std::shared_ptr<const SendTableRegistry> classes = state_.entities_.classes();
+		state_.string_tables_ = StringTableRegistry();
+		state_.game_events_ = GameEventList();
+		state_.entities_.load_classes(std::move(classes));
+		state_.server_tick_ = 0;
+		state_.paused_ = false;
+		pending_send_tables_.clear();
+	}
+	state_.server_info_ = message;
+}
+
+void MessageProcessor::handle_send_table(const SendTableMessage &message) {
+	// A demo's classes come from its DataTables frame: its svc_SendTable
+	// messages stay unread, so that one the parser cannot read (a table
+	// larger than the engine's buffer) does not stop the parse.
+	if (class_source_ == ClassSource::DataTables) {
+		return;
+	}
+	if (pending_send_tables_.size() >= kMaxDataTables) {
+		fail(ErrorKind::Malformed,
+			"more than " + std::to_string(kMaxDataTables) + " svc_SendTable messages before their svc_ClassInfo");
+	}
+	BitStream data = message.data;
+	pending_send_tables_.push_back(read_send_table_infos(data, message.needs_decoder));
+}
+
+void MessageProcessor::handle_class_info(DemoHandler &handler, const ClassInfoMessage &message) {
+	// With create_on_client the client uses its own send tables, which a
+	// demo's DataTables frame brings or use_send_tables gave; otherwise the
+	// server sent its tables before.
+	if (class_source_ == ClassSource::DataTables || message.create_on_client || pending_send_tables_.empty()) {
+		return;
+	}
+	std::vector<ServerClass> classes(message.entries.size());
+	for (std::size_t i = 0; i < classes.size(); ++i) {
+		classes[i].id = message.entries[i].class_id;
+		classes[i].name = message.entries[i].class_name;
+		classes[i].table_name = message.entries[i].table_name;
+	}
+	auto registry = std::make_shared<SendTableRegistry>();
+	const int max_classes = state_.server_info_ ? state_.server_info_->max_classes : 0;
+	registry->load(std::move(pending_send_tables_), std::move(classes), max_classes);
+	pending_send_tables_.clear();
+	state_.entities_.load_classes(std::move(registry));
+	handler.on_data_tables(state_);
+}
+
+void MessageProcessor::use_send_tables(DemoHandler &handler, std::shared_ptr<const SendTableRegistry> tables) {
+	guarded([&] {
+		if (!tables || !tables->loaded()) {
+			fail(ErrorKind::State, "no send tables to use");
+		}
+		state_.entities_.load_classes(std::move(tables));
+		handler.on_data_tables(state_);
+	});
+}
+
+void MessageProcessor::process_data_tables(DemoHandler &handler, BitStream data) {
+	guarded([&] { load_data_tables(handler, data); });
+}
+
+void MessageProcessor::load_data_tables(DemoHandler &handler, BitStream &data) {
 	std::vector<SendTable> tables;
 	while (data.read_bool()) {
 		tables.push_back(read_send_table(data));
@@ -323,7 +359,11 @@ void DemoParser::handle_data_tables(DemoHandler &handler, BitStream data) {
 	handler.on_data_tables(state_);
 }
 
-void DemoParser::handle_string_tables_snapshot(DemoHandler &handler, BitStream data) {
+void MessageProcessor::process_string_tables_snapshot(DemoHandler &handler, BitStream data) {
+	guarded([&] { load_string_tables_snapshot(handler, data); });
+}
+
+void MessageProcessor::load_string_tables_snapshot(DemoHandler &handler, BitStream &data) {
 	// The client side entries, which only the recording client had, are not kept.
 	StringTablesSnapshot snapshot = read_string_tables_snapshot(data);
 	for (StringTablesSnapshot::Table &snapshot_table : snapshot.tables) {
@@ -339,7 +379,7 @@ void DemoParser::handle_string_tables_snapshot(DemoHandler &handler, BitStream d
 	}
 }
 
-void DemoParser::handle_create_string_table(DemoHandler &handler, const CreateStringTableMessage &message) {
+void MessageProcessor::handle_create_string_table(DemoHandler &handler, const CreateStringTableMessage &message) {
 	StringTable &table = state_.string_tables_.create(spec_of(message));
 	BitStream data = message.data;
 	const std::vector<StringTableChange> changes = table.parse_update(data, message.entry_count);
@@ -347,14 +387,14 @@ void DemoParser::handle_create_string_table(DemoHandler &handler, const CreateSt
 	handle_string_table_changes(handler, table, changes);
 }
 
-void DemoParser::handle_update_string_table(DemoHandler &handler, const UpdateStringTableMessage &message) {
+void MessageProcessor::handle_update_string_table(DemoHandler &handler, const UpdateStringTableMessage &message) {
 	StringTable &table = state_.string_tables_.table(message.table_id);
 	BitStream data = message.data;
 	const std::vector<StringTableChange> changes = table.parse_update(data, message.changed_entries);
 	handle_string_table_changes(handler, table, changes);
 }
 
-void DemoParser::handle_string_table_changes(
+void MessageProcessor::handle_string_table_changes(
 	DemoHandler &handler, const StringTable &table, const std::vector<StringTableChange> &changes) {
 	const bool is_baselines = table.name() == "instancebaseline";
 	for (const auto &change : changes) {
@@ -365,7 +405,7 @@ void DemoParser::handle_string_table_changes(
 	}
 }
 
-void DemoParser::handle_game_event(DemoHandler &handler, const GameEventMessage &message) {
+void MessageProcessor::handle_game_event(DemoHandler &handler, const GameEventMessage &message) {
 	if (!state_.game_events_.loaded()) {
 		fail(ErrorKind::State, "game event before the game event list");
 	}
@@ -374,7 +414,7 @@ void DemoParser::handle_game_event(DemoHandler &handler, const GameEventMessage 
 	handler.on_game_event(state_, event);
 }
 
-void DemoParser::handle_packet_entities(DemoHandler &handler, const PacketEntitiesMessage &message) {
+void MessageProcessor::handle_packet_entities(DemoHandler &handler, const PacketEntitiesMessage &message) {
 	const AppliedEntities applied = state_.entities_.apply(message, state_.instance_baselines(), state_.server_tick_);
 	if (applied.from_older_frame) {
 		++state_.diagnostics_.older_frame_deltas;
@@ -388,13 +428,13 @@ void DemoParser::handle_packet_entities(DemoHandler &handler, const PacketEntiti
 	}
 }
 
-void DemoParser::handle_temp_entities(DemoHandler &handler, const TempEntitiesMessage &message) {
+void MessageProcessor::handle_temp_entities(DemoHandler &handler, const TempEntitiesMessage &message) {
 	for (const TempEntity &event : state_.entities_.read_temp_entities(message)) {
 		handler.on_temp_entity(state_, event);
 	}
 }
 
-void DemoParser::handle_sounds(DemoHandler &handler, const SoundsMessage &message) {
+void MessageProcessor::handle_sounds(DemoHandler &handler, const SoundsMessage &message) {
 	std::vector<Sound> sounds;
 	try {
 		sounds = read_sounds(message, state_.protocol());
@@ -413,7 +453,7 @@ void DemoParser::handle_sounds(DemoHandler &handler, const SoundsMessage &messag
 	}
 }
 
-void DemoParser::handle_user_message(DemoHandler &handler, const UserMessageData &message) {
+void MessageProcessor::handle_user_message(DemoHandler &handler, const UserMessageData &message) {
 	UserMessage decoded;
 	try {
 		decoded = decode_user_message(message.type, message.data, *state_.user_message_names_);
@@ -427,6 +467,70 @@ void DemoParser::handle_user_message(DemoHandler &handler, const UserMessageData
 		decoded.body = RawUserMessage{};
 	}
 	handler.on_user_message(state_, decoded);
+}
+
+DemoParser::DemoParser(DemoFile demo, ParseOptions options)
+	: demo_(std::move(demo)), processor_(demo_.header(), std::move(options), ClassSource::DataTables) {}
+
+void DemoParser::run(DemoHandler &handler) {
+	while (step(handler)) {
+	}
+}
+
+bool DemoParser::step(DemoHandler &handler) {
+	if (failure_) {
+		fail(ErrorKind::State, "the parse failed before: " + *failure_);
+	}
+	try {
+		return step_frame(handler);
+	} catch (const std::exception &error) {
+		// The state is half applied now; nothing may go on from it.
+		failure_ = error.what();
+		throw;
+	} catch (...) {
+		failure_ = "unknown error";
+		throw;
+	}
+}
+
+bool DemoParser::step_frame(DemoHandler &handler) {
+	if (finished_) {
+		return false;
+	}
+	ParserState &state = processor_.state_;
+	if (!started_) {
+		started_ = true;
+		handler.on_header(state);
+	}
+	std::optional<Packet> packet = demo_.next();
+	if (!packet) {
+		finished_ = true;
+		handler.on_end(state);
+		return false;
+	}
+	// The signon frames carry the server's tick count at the start of the
+	// recording; demo ticks count from 0 with the SyncTick frame.
+	in_signon_ = in_signon_ && packet->type != PacketType::SyncTick && packet->type != PacketType::Packet;
+	state.demo_tick_ = in_signon_ ? 0 : packet->tick;
+	handler.on_packet(state, *packet);
+	handle_packet(handler, *packet);
+	if (packet->type == PacketType::Stop) {
+		finished_ = true;
+		ended_with_stop_ = true;
+		handler.on_end(state);
+		return false;
+	}
+	return true;
+}
+
+void DemoParser::handle_packet(DemoHandler &handler, const Packet &packet) {
+	if (const auto *messages = std::get_if<MessagePacket>(&packet.body)) {
+		processor_.process_messages(handler, messages->data);
+	} else if (const auto *tables = std::get_if<DataTablesPacket>(&packet.body)) {
+		processor_.process_data_tables(handler, tables->data);
+	} else if (const auto *snapshot = std::get_if<StringTablesPacket>(&packet.body)) {
+		processor_.process_string_tables_snapshot(handler, snapshot->data);
+	}
 }
 
 }  // namespace tfdemo

@@ -3,10 +3,13 @@
 //
 // The wire constants of the net messages, each once: the field widths of
 // common/protocol.h and of the message classes of common/netmessages.cpp,
-// and the network protocol versions at which a message's layout changes.
+// the engine's limits on what a client keeps of them, and the network
+// protocol versions at which a message's layout changes.
 // Entity indices and serials are in tfdemo/types.hpp (kEntityIndexBits,
 // kEntitySerialBits), message type ids in tfdemo/messages.hpp.
 #pragma once
+
+#include <cstddef>
 
 namespace tfdemo {
 
@@ -28,6 +31,11 @@ inline constexpr unsigned kSoundIndexBitsBefore23 = 13;
 inline constexpr float kNetTickScale = 100000.0f;  // NET_TICK_SCALEUP
 // SVC_VoiceInit sends its sample rate only with this quality.
 inline constexpr unsigned kVoiceQualityWithSampleRate = 255;
+
+// Limits.
+// MAX_DATATABLES (public/dt_common.h): the svc_SendTable messages a client
+// keeps before the svc_ClassInfo that lists their classes.
+inline constexpr std::size_t kMaxDataTables = 1024;
 
 // Network protocol versions: a message is read and written another way
 // above (or from) each of them.

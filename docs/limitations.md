@@ -81,3 +81,27 @@ the match summary and direct hits, re-encoding, the pose splice and the entity e
 - the players' active weapon and the buildings' ammunition in the game state.
 
 See [c-api/overview.md](c-api/overview.md).
+
+## Live connections
+
+libtfnet and tfsourcetv ([cpp/network.md](cpp/network.md), [tfsourcetv.md](tfsourcetv.md)) connect as the
+game's client does, with these limits:
+
+- **Send tables from a demo.** A connection needs the send tables of a demo of the same server build. SourceTV
+  sends none, and a game server's `sv_sendtables` tables cannot be read: Team Fortress 2's
+  `_ST_m_ConditionData` outgrows the 4096-byte buffer the engine writes each table into, so the server sends
+  it cut short. The engine's own client cannot read them either.
+- **Players only on `sv_lan 1`.** A player's connect carries a made-up Steam ticket; a server that
+  authenticates with Steam refuses it.
+- **No passwords.** Neither `sv_password` nor `tv_password` can be given.
+- **No voice, no files.** Voice is neither sent nor decoded (Steam voice needs a codec library), and file
+  requests of the server (sprays) are denied.
+- **No SourceTV relays, no Steam datagram relay.** The connection is plain UDP to one address.
+- **No compression of outgoing data.** What libtfnet sends is never compressed; what it receives may be.
+- **One thread.** A connection belongs to one thread, and it only works while `poll()` is called: a client
+  that does not poll for longer than the server's timeout is disconnected.
+- **Not from 127.0.0.1.** A server ignores packets from the loopback address; use the machine's own.
+- **IPv4 first.** Game servers and SourceTV listen on IPv4 only, so a host name's IPv4 addresses are tried
+  first; an IPv6 address is used only when the name has no IPv4 one.
+- **No end-to-end test on Windows and macOS.** The end-to-end test runs on Linux; the other platforms build
+  and run the unit tests.

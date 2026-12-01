@@ -19,7 +19,8 @@ class TfdemoTestConan(ConanFile):
 
     def build(self):
         cmake = CMake(self)
-        cmake.configure(variables={"CONSUMER_C_API": bool(self.dependencies["tfdemo"].options.c_api)})
+        options = self.dependencies["tfdemo"].options
+        cmake.configure(variables={"CONSUMER_C_API": bool(options.c_api), "CONSUMER_NET": bool(options.net)})
         cmake.build()
 
     def test(self):
@@ -27,3 +28,5 @@ class TfdemoTestConan(ConanFile):
             self.run(os.path.join(self.cpp.build.bindir, "consumer"), env="conanrun")
             if self.dependencies["tfdemo"].options.c_api:
                 self.run(os.path.join(self.cpp.build.bindir, "consumer_c"), env="conanrun")
+            if self.dependencies["tfdemo"].options.net:
+                self.run(os.path.join(self.cpp.build.bindir, "consumer_net"), env="conanrun")

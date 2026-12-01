@@ -1,9 +1,14 @@
 # Copyright 2026 davenonymous
 # SPDX-License-Identifier: MIT
 #
-# find_package(tfdemo): the targets tfdemo::tfdemo (the C++ library) and,
-# when it was built, tfdemo::tfdemo_c (the C API).
+# find_package(tfdemo): the targets tfdemo::tfdemo (the C++ library),
+# tfdemo::tfnet (live connections, the component "net") and tfdemo::tfdemo_c
+# (the C API), each when it was built.
 @PACKAGE_INIT@
 
 include("${CMAKE_CURRENT_LIST_DIR}/tfdemoTargets.cmake")
+set(tfdemo_net_FOUND FALSE)
+if(TARGET tfdemo::tfnet)
+  set(tfdemo_net_FOUND TRUE)
+endif()
 check_required_components(tfdemo)

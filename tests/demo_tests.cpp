@@ -409,3 +409,30 @@ TEST(moved_parser_keeps_its_entities_and_baselines) {
 	const ServerClass &item = assigned.state().send_tables().server_class(0);
 	CHECK(!assigned.state().entering_baseline(item, 1, 0, false)[0].is_set());
 }
+
+// A demo's classes come from its DataTables frame: its svc_SendTable messages
+// stay unread, and svc_ClassInfo does not replace the classes; a processor
+// that takes its classes from messages reads them.
+TEST(demo_parser_leaves_send_table_messages_unread) {
+	const auto [tables, registry] = synthetic::data_tables_of(synthetic::int_table("DT_Item", {"m_iValue"}), "CItem");
+	BitWriter unreadable;
+	unreadable.write_bits(0, 3);
+	ClassInfoMessage classes;
+	classes.class_count = 1;
+	classes.entries.push_back({0, "CThing", "DT_Thing"});
+	const std::vector<Message> messages = {SendTableMessage{true, unreadable.stream()}, classes};
+	DemoWriter writer(synthetic::header());
+	writer.write(tables);
+	writer.write(synthetic::messages_frame(PacketType::Signon, 0, messages));
+	writer.write(Packet{PacketType::Stop, 0, StopPacket{}});
+
+	DemoParser parser(DemoFile(Bytes::copy(writer.bytes().data(), writer.bytes().size())));
+	DemoHandler none;
+	parser.run(none);
+	CHECK(parser.ended_with_stop());
+	CHECK(parser.state().send_tables().find_class("CItem") != nullptr);
+	CHECK(parser.state().send_tables().find_class("CThing") == nullptr);
+
+	MessageProcessor live(synthetic::header(), {}, ClassSource::Messages);
+	CHECK_THROWS(live.process_message(none, messages.front()), ErrorKind::Truncated);
+}

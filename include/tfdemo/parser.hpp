@@ -91,9 +91,11 @@ public:
 	float tick_interval() const noexcept;
 	bool paused() const noexcept { return paused_; }
 
-	// The server classes of the last DataTables frame (none before it).
+	// The server classes: of the last DataTables frame, of an SVC_ClassInfo
+	// with the server's own send tables (ClassSource::Messages), or given by
+	// MessageProcessor::use_send_tables, whichever came last; none before.
 	const SendTableRegistry &send_tables() const noexcept { return *entities_.classes(); }
-	// The same, shared: each DataTables frame makes a new registry, so one
+	// The same, shared: each new set of classes is a new registry, so one
 	// held from here stays as it is, and so do the class pointers into it
 	// (EntitySnapshot, PerClassCache).
 	const std::shared_ptr<const SendTableRegistry> &shared_send_tables() const noexcept { return entities_.classes(); }
@@ -123,6 +125,7 @@ public:
 
 private:
 	friend class DemoParser;
+	friend class MessageProcessor;
 
 	const StringTable *instance_baselines() const { return string_tables_.find("instancebaseline"); }
 
@@ -204,13 +207,92 @@ private:
 	std::vector<DemoHandler *> handlers_;
 };
 
+// Where a MessageProcessor takes its server classes from.
+enum class ClassSource : std::uint8_t {
+	// A DataTables frame (process_data_tables) or use_send_tables only, as a
+	// demo's classes come from its DataTables frame: svc_SendTable is not
+	// read, and svc_ClassInfo leaves the classes as they are. DemoParser's.
+	DataTables,
+	// Those, and the svc_SendTable messages a game server sends with
+	// sv_sendtables 1: the svc_ClassInfo after them lists their classes and
+	// replaces the classes with them (CL_ParseClassInfo). At most
+	// MAX_DATATABLES (1024) svc_SendTable messages wait for it; one more is a
+	// ParseError of kind Malformed. A live client's.
+	Messages,
+};
+
+// Keeps the state a client has from the net messages it receives and tells
+// a handler what they change: what DemoParser does with the messages of a
+// demo's frames, for messages from anywhere else, such as a live
+// connection (libtfnet) or a capture. A message is told to the handler
+// (on_message) before it is applied. After a ParseError (or an exception of
+// the handler) the state is half applied: every further process_* or
+// use_send_tables call throws a ParseError of kind State that tells the
+// first failure. The state stays readable.
+class MessageProcessor {
+public:
+	// A processor for messages of network protocol `header.network_protocol`;
+	// the header is what ParserState::header() tells (all but the protocol
+	// may stay empty for messages that come from no demo).
+	explicit MessageProcessor(
+		DemoHeader header, ParseOptions options = {}, ClassSource class_source = ClassSource::Messages);
+
+	const ParserState &state() const noexcept { return state_; }
+
+	// Every message of `messages` in order, as CNetChan::ProcessMessages
+	// reads them: up to fewer bits than a message type are left.
+	void process_messages(DemoHandler &handler, BitStream messages);
+	// One message, read elsewhere.
+	void process_message(DemoHandler &handler, const Message &message);
+	// The send tables and server classes of a DataTables frame.
+	void process_data_tables(DemoHandler &handler, BitStream data);
+	// The string tables of a dem_stringtables frame.
+	void process_string_tables_snapshot(DemoHandler &handler, BitStream data);
+	// Send tables from elsewhere, such as a demo of the same server build:
+	// SourceTV never sends its own (ClassInfoMessage::create_on_client).
+	// Every entity and baseline is forgotten, as with a DataTables frame.
+	// A ParseError of kind State for no or empty tables.
+	void use_send_tables(DemoHandler &handler, std::shared_ptr<const SendTableRegistry> tables);
+
+private:
+	template <typename Work>
+	void guarded(Work &&work);
+	void apply_message(DemoHandler &handler, const Message &message);
+	void load_data_tables(DemoHandler &handler, BitStream &data);
+	void load_string_tables_snapshot(DemoHandler &handler, BitStream &data);
+	void handle_send_table(const SendTableMessage &message);
+	void handle_create_string_table(DemoHandler &handler, const CreateStringTableMessage &message);
+	void handle_update_string_table(DemoHandler &handler, const UpdateStringTableMessage &message);
+	void handle_string_table_changes(
+		DemoHandler &handler, const StringTable &table, const std::vector<StringTableChange> &changes);
+	void handle_server_info(const ServerInfoMessage &message);
+	void handle_class_info(DemoHandler &handler, const ClassInfoMessage &message);
+	void handle_game_event(DemoHandler &handler, const GameEventMessage &message);
+	void handle_user_message(DemoHandler &handler, const UserMessageData &message);
+	void handle_sounds(DemoHandler &handler, const SoundsMessage &message);
+	void handle_packet_entities(DemoHandler &handler, const PacketEntitiesMessage &message);
+	void handle_temp_entities(DemoHandler &handler, const TempEntitiesMessage &message);
+
+	friend class DemoParser;
+
+	ParseOptions options_;
+	ClassSource class_source_;
+	ParserState state_;
+	// The svc_SendTable messages before the svc_ClassInfo that lists their
+	// classes (a game server sends both when sv_sendtables is on), at most
+	// MAX_DATATABLES.
+	std::vector<SendTable> pending_send_tables_;
+	// The message of the first failure; every call throws once it is set.
+	std::optional<std::string> failure_;
+};
+
 // Reads a demo frame by frame, keeps the state a client would have, and
 // tells a handler what happens. Parsing stops at the first ParseError.
 class DemoParser {
 public:
 	explicit DemoParser(DemoFile demo, ParseOptions options = {});
 
-	const ParserState &state() const noexcept { return state_; }
+	const ParserState &state() const noexcept { return processor_.state(); }
 	const DemoFile &demo() const noexcept { return demo_; }
 
 	// Handles the next frame; false once the demo has ended (on_end was
@@ -227,23 +309,9 @@ public:
 private:
 	bool step_frame(DemoHandler &handler);
 	void handle_packet(DemoHandler &handler, const Packet &packet);
-	void handle_messages(DemoHandler &handler, const MessagePacket &packet);
-	void handle_message(DemoHandler &handler, const Message &message);
-	void handle_data_tables(DemoHandler &handler, BitStream data);
-	void handle_string_tables_snapshot(DemoHandler &handler, BitStream data);
-	void handle_create_string_table(DemoHandler &handler, const CreateStringTableMessage &message);
-	void handle_update_string_table(DemoHandler &handler, const UpdateStringTableMessage &message);
-	void handle_string_table_changes(
-		DemoHandler &handler, const StringTable &table, const std::vector<StringTableChange> &changes);
-	void handle_game_event(DemoHandler &handler, const GameEventMessage &message);
-	void handle_user_message(DemoHandler &handler, const UserMessageData &message);
-	void handle_sounds(DemoHandler &handler, const SoundsMessage &message);
-	void handle_packet_entities(DemoHandler &handler, const PacketEntitiesMessage &message);
-	void handle_temp_entities(DemoHandler &handler, const TempEntitiesMessage &message);
 
 	DemoFile demo_;
-	ParseOptions options_;
-	ParserState state_;
+	MessageProcessor processor_;
 	bool started_ = false;
 	bool finished_ = false;
 	bool in_signon_ = true;

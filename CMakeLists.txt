@@ -1,12 +1,14 @@
 # Copyright 2026 davenonymous
 # SPDX-License-Identifier: MIT
 #
-# libtfdemo: the C++ library (tfdemo::tfdemo), its C API as a shared library
-# (tfdemo::tfdemo_c), the tfdemo command line tool, the tests and the
-# fuzzers. Consumed with find_package(tfdemo) after an install, with
-# FetchContent or add_subdirectory (tools and tests are then off), or with
-# pkg-config (tfdemo-cpp.pc for libtfdemo-cpp, tfdemo.pc for the C API's
-# libtfdemo).
+# libtfdemo: the C++ library (tfdemo::tfdemo), libtfnet for live
+# connections to servers (tfdemo::tfnet, TFDEMO_BUILD_NET), their C API as a
+# shared library (tfdemo::tfdemo_c), the tfdemo and tfsourcetv command line
+# tools, the tests and the fuzzers. Consumed with find_package(tfdemo)
+# (COMPONENTS net for tfdemo::tfnet) after an install, with FetchContent or
+# add_subdirectory (tools and tests are then off), or with pkg-config
+# (tfdemo-cpp.pc for libtfdemo-cpp, tfnet-cpp.pc for libtfnet-cpp, tfdemo.pc
+# for the C API's libtfdemo).
 cmake_minimum_required(VERSION 3.16)
 
 # The version is written once, in include/tfdemo/version.hpp.
@@ -32,6 +34,7 @@ else()
 endif()
 
 option(TFDEMO_BUILD_C_API "Build the C API shared library" ON)
+option(TFDEMO_BUILD_NET "Build libtfnet (live connections to servers), its C API and the tfsourcetv tool" ON)
 option(TFDEMO_BUILD_TOOLS "Build the tfdemo command line tool" ${TFDEMO_IS_TOP_LEVEL})
 option(TFDEMO_BUILD_TESTS "Build the tests" ${TFDEMO_IS_TOP_LEVEL})
 option(TFDEMO_BUILD_FUZZERS "Build the libFuzzer targets (clang only)" OFF)
@@ -96,6 +99,33 @@ else()
   set_target_properties(tfdemo PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 endif()
 
+# libtfnet: live connections (tfdemo::tfnet), on top of the C++ library.
+if(TFDEMO_BUILD_NET)
+  file(GLOB TFNET_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/src/net/*.cpp)
+  list(FILTER TFNET_SOURCES EXCLUDE REGEX ".*/c_api\\.cpp$")
+  add_library(tfnet ${TFNET_SOURCES})
+  add_library(tfdemo::tfnet ALIAS tfnet)
+  target_link_libraries(tfnet PUBLIC tfdemo)
+  if(WIN32)
+    target_link_libraries(tfnet PRIVATE ws2_32)
+  endif()
+  target_include_directories(tfnet PUBLIC
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+  target_compile_options(tfnet PRIVATE ${TFDEMO_WARNINGS})
+  set_target_properties(tfnet PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    VERSION ${PROJECT_VERSION}
+    SOVERSION ${PROJECT_VERSION_MAJOR}
+    OUTPUT_NAME tfnet-cpp)
+  get_target_property(TFNET_LIBRARY_TYPE tfnet TYPE)
+  if(TFNET_LIBRARY_TYPE STREQUAL "SHARED_LIBRARY")
+    set_target_properties(tfnet PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+  else()
+    set_target_properties(tfnet PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+  endif()
+endif()
+
 # The C API: a shared library exporting only the tfdemo_* functions.
 if(TFDEMO_BUILD_C_API)
   add_library(tfdemo_c SHARED src/c_api.cpp)
@@ -105,6 +135,11 @@ if(TFDEMO_BUILD_C_API)
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
   target_compile_definitions(tfdemo_c PRIVATE TFDEMO_BUILDING_C_API)
+  if(TFDEMO_BUILD_NET)
+    # The C API of libtfnet is part of the C library.
+    target_sources(tfdemo_c PRIVATE src/net/c_api.cpp)
+    target_link_libraries(tfdemo_c PRIVATE tfnet)
+  endif()
   target_compile_options(tfdemo_c PRIVATE ${TFDEMO_WARNINGS})
   target_compile_options(tfdemo_c PUBLIC ${TFDEMO_FLOAT_MATH_FLAGS})
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -120,10 +155,21 @@ if(TFDEMO_BUILD_C_API)
 endif()
 
 if(TFDEMO_BUILD_TOOLS)
-  add_executable(tfdemo_cli tools/tfdemo/main.cpp tools/tfdemo/json.cpp)
-  target_link_libraries(tfdemo_cli PRIVATE tfdemo)
+  # The JSON code both tools share.
+  add_library(tfdemo_tool_common STATIC tools/common/json.cpp tools/common/values.cpp)
+  target_link_libraries(tfdemo_tool_common PUBLIC tfdemo)
+  target_include_directories(tfdemo_tool_common PUBLIC ${PROJECT_SOURCE_DIR}/tools/common)
+  target_compile_options(tfdemo_tool_common PRIVATE ${TFDEMO_WARNINGS})
+  add_executable(tfdemo_cli tools/tfdemo/main.cpp)
+  target_link_libraries(tfdemo_cli PRIVATE tfdemo_tool_common)
   target_compile_options(tfdemo_cli PRIVATE ${TFDEMO_WARNINGS})
   set_target_properties(tfdemo_cli PROPERTIES OUTPUT_NAME tfdemo)
+  if(TFDEMO_BUILD_NET)
+    find_package(Threads REQUIRED)
+    add_executable(tfsourcetv tools/tfsourcetv/main.cpp)
+    target_link_libraries(tfsourcetv PRIVATE tfdemo_tool_common tfnet Threads::Threads)
+    target_compile_options(tfsourcetv PRIVATE ${TFDEMO_WARNINGS})
+  endif()
 endif()
 
 if(TFDEMO_BUILD_TESTS)
@@ -140,6 +186,9 @@ if(TFDEMO_INSTALL)
   set(TFDEMO_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/tfdemo)
 
   set(TFDEMO_INSTALL_TARGETS tfdemo)
+  if(TFDEMO_BUILD_NET)
+    list(APPEND TFDEMO_INSTALL_TARGETS tfnet)
+  endif()
   if(TFDEMO_BUILD_C_API)
     list(APPEND TFDEMO_INSTALL_TARGETS tfdemo_c)
   endif()
@@ -147,9 +196,17 @@ if(TFDEMO_INSTALL)
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-  install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  if(TFDEMO_BUILD_NET)
+    install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  else()
+    install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+      PATTERN "tfnet.h" EXCLUDE PATTERN "tfnet" EXCLUDE)
+  endif()
   if(TFDEMO_BUILD_TOOLS)
     install(TARGETS tfdemo_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    if(TFDEMO_BUILD_NET)
+      install(TARGETS tfsourcetv RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
   endif()
   install(FILES LICENSE.txt licenses/tf-demo-parser.txt DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
@@ -181,6 +238,14 @@ if(TFDEMO_INSTALL)
   endif()
   configure_file(cmake/tfdemo-cpp.pc.in ${PROJECT_BINARY_DIR}/tfdemo-cpp.pc @ONLY)
   install(FILES ${PROJECT_BINARY_DIR}/tfdemo-cpp.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+  if(TFDEMO_BUILD_NET)
+    set(TFNET_PC_LIBS "")
+    if(WIN32)
+      set(TFNET_PC_LIBS " -lws2_32")
+    endif()
+    configure_file(cmake/tfnet-cpp.pc.in ${PROJECT_BINARY_DIR}/tfnet-cpp.pc @ONLY)
+    install(FILES ${PROJECT_BINARY_DIR}/tfnet-cpp.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+  endif()
   if(TFDEMO_BUILD_C_API)
     configure_file(cmake/tfdemo.pc.in ${PROJECT_BINARY_DIR}/tfdemo.pc @ONLY)
     install(FILES ${PROJECT_BINARY_DIR}/tfdemo.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)

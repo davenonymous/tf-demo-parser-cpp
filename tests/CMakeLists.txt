@@ -68,8 +68,21 @@ add_executable(tfdemo_tests
   gamestate_tests.cpp
   writer_tests.cpp
   encoding_tests.cpp
-  anonymize_tests.cpp)
+  anonymize_tests.cpp
+  netchan_tests.cpp)
 target_link_libraries(tfdemo_tests PRIVATE tfdemo)
+if(TFDEMO_BUILD_NET)
+  # connection_tests.cpp connects to a made-up server on 127.0.0.1 (fake_server.hpp).
+  target_sources(tfdemo_tests PRIVATE channel_tests.cpp connection_tests.cpp)
+  target_link_libraries(tfdemo_tests PRIVATE tfnet)
+  if(WIN32)
+    target_link_libraries(tfdemo_tests PRIVATE ws2_32)
+  endif()
+  # The player of the end-to-end test (e2e/run.sh), which needs a server.
+  add_executable(tfnet_player_check e2e/player_check.cpp)
+  target_link_libraries(tfnet_player_check PRIVATE tfnet)
+  target_compile_options(tfnet_player_check PRIVATE ${TFDEMO_WARNINGS})
+endif()
 # The tests reach internal headers such as compression.hpp.
 target_include_directories(tfdemo_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(tfdemo_tests PRIVATE ${TFDEMO_WARNINGS})
@@ -96,6 +109,16 @@ if(TFDEMO_BUILD_C_API)
   add_executable(tfdemo_c_test c_api_test.c)
   target_link_libraries(tfdemo_c_test PRIVATE tfdemo_c)
   target_compile_definitions(tfdemo_c_test PRIVATE TFDEMO_EXPECTED_VERSION="${PROJECT_VERSION}")
+  if(TFDEMO_BUILD_NET)
+    target_compile_definitions(tfdemo_c_test PRIVATE TFDEMO_TEST_NET)
+    # The made-up server a connection of the C API connects to, in C++.
+    target_sources(tfdemo_c_test PRIVATE c_api_fake_server.cpp)
+    target_link_libraries(tfdemo_c_test PRIVATE tfnet)
+    target_include_directories(tfdemo_c_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    if(WIN32)
+      target_link_libraries(tfdemo_c_test PRIVATE ws2_32)
+    endif()
+  endif()
   if(MSVC)
     target_compile_definitions(tfdemo_c_test PRIVATE _CRT_SECURE_NO_WARNINGS)
   endif()
