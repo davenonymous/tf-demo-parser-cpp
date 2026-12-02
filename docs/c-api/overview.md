@@ -85,7 +85,7 @@ int main(int argc, char **argv) {
 ```
 
 ```
-map cp_process_f12, tfdemo 1.2.0
+map cp_process_f12, tfdemo 1.3.0
 tick 29: user 5 killed user 13 with tf_projectile_pipe
 tick 47: user 9 killed user 5 with the_winger
 ...
@@ -107,7 +107,7 @@ At run time the program needs the shared library: on the library path (`LD_LIBRA
 `DYLD_LIBRARY_PATH`), next to the program on Windows, or found through an rpath. The soname carries the major
 version (`libtfdemo.so.1`), so a program built against 1.x runs with every later 1.x.
 
-`tfdemo_version()` returns the version of the loaded library, such as `"1.2.0"`.
+`tfdemo_version()` returns the version of the loaded library, such as `"1.3.0"`.
 
 ## Conventions
 

@@ -6,6 +6,8 @@ within a major version. A release's section is its release notes.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-02
+
 ### Added
 
 - libtfnet: a server password, `ConnectOptions::password` (C: `tfnet_options_set_password`), sent with the
@@ -106,7 +108,8 @@ Initial release. libtfdemo is a C++17 library without dependencies that reads an
 with a C API (`libtfdemo`) and the `tfdemo` JSON tool. It is a port of tf-demo-parser 0.7.2 (Rust), corrected
 against the engine.
 
-[Unreleased]: https://github.com/davenonymous/tf-demo-parser-cpp/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/davenonymous/tf-demo-parser-cpp/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/davenonymous/tf-demo-parser-cpp/releases/tag/v1.3.0
 [1.2.0]: https://github.com/davenonymous/tf-demo-parser-cpp/releases/tag/v1.2.0
 [1.1.0]: https://github.com/davenonymous/tf-demo-parser-cpp/releases/tag/v1.1.0
 [1.0.0]: https://github.com/davenonymous/tf-demo-parser-cpp/releases/tag/v1.0.0
