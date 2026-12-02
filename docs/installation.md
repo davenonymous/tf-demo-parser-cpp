@@ -27,7 +27,7 @@ The project builds these:
 | C++ library | `libtfdemo-cpp.a` (`tfdemo-cpp.lib` on Windows) | `tfdemo::tfdemo` | `tfdemo-cpp` | C++ programs. The full API. |
 | libtfnet | `libtfnet-cpp.a` (`tfnet-cpp.lib`) | `tfdemo::tfnet` | `tfnet-cpp` | Live connections to servers ([cpp/network.md](cpp/network.md)). Optional, on by default. |
 | C API | `libtfdemo.so`, `libtfdemo.dylib`, `tfdemo.dll` | `tfdemo::tfdemo_c` | `tfdemo` | C programs and bindings to other languages; `tfnet.h` with libtfnet. |
-| Tools | `tfdemo`, `tfsourcetv` (`.exe`) | - | - | Reading demos from the shell, as JSON; watching a server's SourceTV ([tfsourcetv.md](tfsourcetv.md)). |
+| Tools | `tfdemo`, `tfsourcetv`, `tfplayer` (`.exe`) | - | - | Reading demos from the shell, as JSON; watching a server's SourceTV ([tfsourcetv.md](tfsourcetv.md)); a test player on a LAN server ([tfplayer.md](tfplayer.md)). |
 
 The C++ libraries are static by default. The C API is always a shared library that exports only the
 `tfdemo_*` functions, and the `tfnet_*` functions when it is built with libtfnet; its soname is the major
@@ -67,6 +67,7 @@ archive per platform:
 ```
 bin/tfdemo                          the tool
 bin/tfsourcetv                      the SourceTV spectator tool
+bin/tfplayer                        the test player tool
 include/tfdemo.h                    the C API
 include/tfnet.h                     the C API of libtfnet
 include/tfdemo/*.hpp                the C++ API
@@ -214,8 +215,8 @@ These CMake options control what is built:
 | Option | Default | Effect |
 |---|---|---|
 | `TFDEMO_BUILD_C_API` | `ON` | Build the C API shared library. |
-| `TFDEMO_BUILD_NET` | `ON` | Build libtfnet, its C API and the `tfsourcetv` tool. |
-| `TFDEMO_BUILD_TOOLS` | `ON` at top level, else `OFF` | Build the `tfdemo` tool (and `tfsourcetv` with libtfnet). |
+| `TFDEMO_BUILD_NET` | `ON` | Build libtfnet, its C API and the `tfsourcetv` and `tfplayer` tools. |
+| `TFDEMO_BUILD_TOOLS` | `ON` at top level, else `OFF` | Build the `tfdemo` tool (and `tfsourcetv` and `tfplayer` with libtfnet). |
 | `TFDEMO_BUILD_TESTS` | `ON` at top level, else `OFF` | Build the tests. |
 | `TFDEMO_BUILD_FUZZERS` | `OFF` | Build the libFuzzer targets (Clang only). |
 | `TFDEMO_INSTALL` | `ON` at top level, else `OFF` | Generate the install rules. |

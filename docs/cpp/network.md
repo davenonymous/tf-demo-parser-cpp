@@ -11,7 +11,10 @@ or as a player and keeps the same `ParserState` a demo parser keeps.
 - [Connecting with libtfnet](#connecting-with-libtfnet)
 - [Events and subscriptions](#events-and-subscriptions)
 - [The state](#the-state)
+- [Cvar queries](#cvar-queries)
 - [Players](#players)
+- [The LAN guard](#the-lan-guard)
+- [Silence](#silence)
 - [Errors and the end of a connection](#errors-and-the-end-of-a-connection)
 - [The protocol encoding](#the-protocol-encoding)
 - [Messages from anywhere: MessageProcessor](#messages-from-anywhere-messageprocessor)
@@ -27,8 +30,8 @@ or as a player and keeps the same `ParserState` a demo parser keeps.
 | Connections | `tfnet/connection.hpp`, `tfnet/channel.hpp` | libtfnet: sockets, the netchan's sending side, the handshake, the signon, level changes, subscriptions. |
 
 The first four are part of libtfdemo and do no I/O. libtfnet is a library of its own, `tfdemo::tfnet`, built
-with the CMake option `TFDEMO_BUILD_NET` (on by default; see [installation.md](../installation.md)). Its tool is
-[tfsourcetv](../tfsourcetv.md).
+with the CMake option `TFDEMO_BUILD_NET` (on by default; see [installation.md](../installation.md)). Its tools
+are [tfsourcetv](../tfsourcetv.md), a SourceTV spectator, and [tfplayer](../tfplayer.md), a player.
 
 ## Connecting with libtfnet
 
@@ -70,6 +73,8 @@ The constructor connects as the game's client does: it asks the server's version
 `ConnectOptions::version` gives it), gets a challenge and sends the connect, each sent again until answered,
 for at most `connect_timeout`. A server ignores packets from 127.0.0.1; use the machine's own address. A
 host name's IPv4 addresses are tried first, since game servers and SourceTV listen on IPv4 only.
+`ConnectOptions::password` goes with the connect, for a server with a password (`sv_password`, or
+`tv_password` for SourceTV).
 
 `connect_timeout` and `timeout` (how long the server may stay silent) must be above 0 and at most
 `tfnet::kMaxDuration` (24 hours), or the constructor throws an `Error` of kind `Argument`. During a signon,
@@ -83,8 +88,7 @@ server did not confirm. It takes every datagram that is waiting, also with a tim
 events of the time it waited, early once events are ready, so a loop with a short timeout keeps the connection
 healthy. A datagram the engine would drop (a broken split part, compression that does not decompress, a
 packet too short for its header) is dropped and counted; only what the server sends inside a valid packet can
-end the connection. The `ConnectOptions::user_info` cvars go to the server at
-every signon and answer its cvar queries.
+end the connection. The `ConnectOptions::user_info` cvars go to the server at every signon.
 
 ## Events and subscriptions
 
@@ -101,13 +105,14 @@ The others come only for what `subscriptions()` asks for, and the subscriptions 
 
 | Subscription | Event |
 |---|---|
-| `entities` (`EntitySelector::index(n)` or `EntitySelector::of_class("CTFPlayer")`), with `props` | `EntityFrameEvent`: after each frame, the selected entities with the properties named in `props` (by name or `table.name`; `default_entity_props()` when empty), and their `simulation_tick`. An entity selected by index that is missing or out of the PVS is reported with `present` false. |
+| `entities` (`EntitySelector::index(n)`, `EntitySelector::of_class("CTFPlayer")` or a player's `EntitySelector::self()`), with `props` | `EntityFrameEvent`: after each frame, the selected entities with the properties named in `props` (by name or `table.name`; `default_entity_props()` when empty), and their `simulation_tick`. An entity selected by index (or `self()`) that is missing or out of the PVS is reported with `present` false. |
 | `events` (all when the set is empty), changed with `subscribe_event(name, on)` and `subscribe_all_events(on)` | `GameEventReport`, its values by key |
 | `user_messages` | `UserMessageEvent`, decoded where libtfdemo knows the message |
 | `chat` | `ChatEvent`, a `tfdemo::ChatLine` |
-| `menus` | `MenuEvent`, a ShowMenu menu once all its parts arrived |
+| `menus` | `MenuEvent`, a ShowMenu menu once all its parts arrived, with its items |
 | `convars` | `ConVarsEvent`, cvars the server sets on the client |
 | `prints` | `PrintEvent`, the server's console text |
+| `cvar_queries` | `CvarQueryEvent`, a cvar query of the server and its answer ([Cvar queries](#cvar-queries)) |
 | `stats_interval`, set with `subscribe_stats(interval)` | `StatsEvent` |
 
 `subscribe_event` adds a name to those subscribed and takes one out. While all events are subscribed, adding
@@ -120,6 +125,13 @@ A menu comes in parts; one whose text grows beyond 4096 bytes is dropped with it
 that does not fit ShowMenu's layout drops the menu it belongs to without ending the connection, as libtfdemo
 passes over user messages it cannot decode. A level change or unsubscribing from menus drops a menu not yet
 complete.
+
+`MenuEvent::items` are the lines of the text that start with a key, as SourceMod's radio menus write them:
+`->1. text` for an item that can be chosen, `1. text` for one that cannot. Each `MenuItem` has its `key` (1
+to 9, 0 for the tenth), its `text` after the `N. `, and `selectable`, which comes from the menu's `keys` bit
+mask (bit 0 for key 1 up to bit 9 for key 0), not from the arrow. The title and other lines are not items;
+`text` and `keys` stay as the server sent them. A player chooses an item with
+`send_command("menuselect 1")`.
 
 Events own their data and stay valid after the next poll. `simulation_tick()` decodes a property encoded
 against the tick count (`m_flSimulationTime`, `m_flAnimTime`) as the game's client does, for values read from
@@ -137,6 +149,32 @@ const tfdemo::GameState game = tfdemo::read_game_state(connection.state());
 
 `stats()` counts packets and bytes both ways, packets lost on the way and dropped on arrival, reliable
 transfers, entity frames and level changes.
+
+## Cvar queries
+
+A server asks a client for the values of its cvars (`SVC_GetCvarValue`, as SourceMod's
+`QueryClientConVar` sends it), and the connection answers every query. The answer comes from
+`ConnectOptions::cvar_answers` (by cvar name), then from `ConnectOptions::user_info`; any other cvar is
+answered `CvarStatus::NotFound`. A `CvarAnswer` is either a value or a status:
+
+| `CvarStatus` | The server gets |
+|---|---|
+| `NotFound` | No cvar of that name. |
+| `NotValid` | A console command of that name, no cvar. |
+| `Protected` | A cvar the server may not query (`FCVAR_SERVER_CAN_NOT_QUERY`). |
+| `Unanswered` | Nothing at all, as from a client that does not reply. |
+
+```cpp
+options.cvar_answers["sv_cheats"] = std::string("0");
+options.cvar_answers["mat_dxlevel"] = tfnet::CvarStatus::Unanswered;
+// ... later, while connected:
+connection.set_cvar_answer("sv_cheats", tfnet::CvarStatus::Protected);
+```
+
+`set_cvar_answer()` changes an answer from the next query on. A name or value with a NUL is an `Error` of kind
+`Argument`, in the options when connecting and in `set_cvar_answer()`. Subscribed to `cvar_queries`, every
+query is reported as a `CvarQueryEvent` with the cvar's name, the query's cookie and the answer given (also
+`Unanswered`).
 
 ## Players
 
@@ -158,16 +196,53 @@ player.set_controls(controls);  // held from the next user command on
 
 The controls are held: every packet carries a user command with them (`clc_Move`, the new command and two
 backups, as `cl_cmdbackup` sends them). The movement follows the movement buttons at 450 units unless
-`Controls::movement` sets it. An impulse and a weapon select go once. A player listens to every game event of
+`Controls::movement` sets it. An impulse and a weapon select go once, and each stays pending until a user
+command carried it: a later `set_controls()` whose `impulse` or `weapon_select` is 0 keeps the pending one,
+another value replaces it, so a change of the buttons right after a select does not cancel it. A player listens to every game event of
 the server's list, as the game's client asks for those its code listens to.
+
+`EntitySelector::self()` selects the player's own entity: its player slot + 1, as the server info of every
+signon tells it, so it follows the slot across level changes. A spectator has no entity of its own: `poll()`
+throws an `Error` of kind `State` while `self()` is among a spectator's subscribed entities, as
+`set_controls()` does for a spectator.
+
+## The LAN guard
+
+A player's made-up Steam ticket only works on a server on `sv_lan 1`, so a player keeps to LAN servers, always;
+there is no option to turn the guard off. Two conditions must hold, or the constructor throws an `Error` of
+kind `Rejected` whose message names the failed one:
+
+| Condition | Checked |
+|---|---|
+| The server's address is private: IPv4 loopback (127/8), RFC 1918 (10/8, 172.16/12, 192.168/16), link-local (169.254/16) or CGNAT (100.64/10); IPv6 loopback (::1), unique local (fc00::/7) or link-local (fe80::/10). An IPv4-mapped IPv6 address counts as its IPv4 address. Of the addresses a name resolves to, the first private one is taken (IPv4 first); public ones are skipped. | Before any socket is opened, so before anything is sent; the refusal names the resolved addresses. |
+| The server's challenge says it is not secure (not VAC secured). A challenge without the server's SteamID and secure byte does not tell, and counts as secure. | After the challenge, before the connect is sent. |
+
+The second condition checks what the server says, not its `sv_lan`. A server on `sv_lan 1` always says it is
+not secure. One on `sv_lan 0` says it is secure once it is logged on to Steam, but not secure with `-insecure`
+or before its logon: such a server on a private address passes the guard, receives the connect and rejects
+the made-up ticket.
+
+Loopback passes the guard, although a game server ignores packets from 127.0.0.1. Spectators are not guarded.
+
+## Silence
+
+`silence(duration)` makes the connection send nothing at all for that long: no packet, so neither `NET_Tick`
+nor user commands nor the confirmations of what arrived, and not even the last packet of a disconnect. It goes
+on receiving: `poll()` handles what the server sends and queues the answers, which go out once the silence
+ends; then it carries on as before. The duration must be above 0 and at most `kMaxDuration`, or it throws an
+`Error` of kind `Argument`; once disconnected, `State`. Another call starts the silence again for its own
+duration.
+
+So that the connection's own silence cannot end it, the server's silence counts only from the end of it: the
+timeout (`ConnectOptions::timeout`) starts again there.
 
 ## Errors and the end of a connection
 
 The constructor and the calls that fail throw `tfnet::Error` with an `ErrorKind`: `Network` (the address does
 not resolve, the port is closed), `Timeout` (no answer), `Rejected` (the server refused, with its reason),
 `State` (such as controls of a spectator) or `Argument`. Once connected, a failure ends the connection
-instead: `poll()` does not throw while connected (but for a `stats_interval` out of range), it returns a
-`DisconnectedEvent` (unreadable messages from the server, a socket that fails or memory that runs out are
+instead: `poll()` does not throw while connected (but for a `stats_interval` out of range or a spectator's
+`self()`), it returns a `DisconnectedEvent` (unreadable messages from the server, a socket that fails or memory that runs out are
 `DisconnectCause::Error` with the failure's message), and the poll after it throws an `Error` of kind `State`.
 Once disconnected, `send_command()` throws too; `state()`, `stats()`, `subscriptions()` and the other getters
 still answer.

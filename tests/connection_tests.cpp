@@ -2,19 +2,23 @@
 // SPDX-License-Identifier: MIT
 //
 // libtfnet's connections against a made-up server on 127.0.0.1
-// (fake_server.hpp): the handshake and the signon, the subscriptions, what
-// the server sends that cannot be read, its disconnect and its silence; and
-// the checks of options and subscriptions, which need no server.
+// (fake_server.hpp): the handshake and the signon, the LAN guard of players,
+// the subscriptions, cvar queries, what the server sends that cannot be
+// read, its disconnect, its silence and the client's, a player's controls;
+// and the checks of options and subscriptions, which need no server. The
+// connection's side of the exchange is fake_connection.hpp's.
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "check.hpp"
+#include "fake_connection.hpp"
 #include "fake_server.hpp"
-#include "synthetic.hpp"
+#include "net/private_address.hpp"
 #include "tfdemo/encoder.hpp"
 #include "tfdemo/gameevent.hpp"
 #include "tfdemo/usermessage.hpp"
@@ -22,13 +26,16 @@
 
 using namespace tfdemo;
 using namespace std::chrono_literals;
+using fake::kFirstTick;
+using fake::kServerCount;
+using fake::menu_part;
+using fake::server_info;
+using fake::server_tables;
+using fake::Traffic;
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-constexpr std::int32_t kServerCount = 3;
-constexpr ServerTick kFirstTick = 100;
 
 template <typename Call>
 bool fails_with(tfnet::ErrorKind kind, Call &&call) {
@@ -38,123 +45,6 @@ bool fails_with(tfnet::ErrorKind kind, Call &&call) {
 		return error.kind() == kind;
 	}
 	return false;
-}
-
-// The send tables of the made-up server: one class of one property.
-std::shared_ptr<const SendTableRegistry> server_tables() {
-	static const auto tables = std::make_shared<const SendTableRegistry>(
-		synthetic::data_tables_of(synthetic::int_table("DT_Fake", {"m_iValue"}), "CFake").second);
-	return tables;
-}
-
-tfnet::ConnectOptions options_for(const fake::Server &server) {
-	tfnet::ConnectOptions options;
-	options.address = server.address();
-	options.version = "1";  // no server query
-	options.send_tables = server_tables();
-	options.connect_timeout = 5s;
-	options.timeout = 5s;
-	return options;
-}
-
-// A connection that went through the server's handshake.
-tfnet::Connection connect(fake::Server &server, tfnet::ConnectOptions options) {
-	server.accept();
-	tfnet::Connection connection(std::move(options));
-	CHECK(server.join());
-	return connection;
-}
-
-// What the connection reported and the server received.
-struct Traffic {
-	std::vector<tfnet::Event> events;
-	std::vector<ClientMessage> messages;
-
-	template <typename T>
-	std::vector<const T *> events_of() const {
-		std::vector<const T *> found;
-		for (const tfnet::Event &event : events) {
-			if (const auto *typed = std::get_if<T>(&event)) {
-				found.push_back(typed);
-			}
-		}
-		return found;
-	}
-	template <typename T>
-	std::vector<const T *> messages_of() const {
-		std::vector<const T *> found;
-		for (const ClientMessage &message : messages) {
-			if (const auto *typed = std::get_if<T>(&message)) {
-				found.push_back(typed);
-			}
-		}
-		return found;
-	}
-};
-
-// Lets both ends send and receive until `done` says so of what came (after
-// `traffic`), the connection ended, or 5 seconds passed.
-template <typename Done>
-Traffic exchange_until(tfnet::Connection &connection, fake::Server &server, Done done, Traffic traffic = {}) {
-	const Clock::time_point deadline = Clock::now() + 5s;
-	while (!done(traffic) && traffic.events_of<tfnet::DisconnectedEvent>().empty() && Clock::now() < deadline) {
-		server.transmit();
-		for (tfnet::Event &event : connection.poll(5ms)) {
-			traffic.events.push_back(std::move(event));
-		}
-		for (ClientMessage &message : server.receive(0ms)) {
-			traffic.messages.push_back(std::move(message));
-		}
-	}
-	return traffic;
-}
-
-// Sends `messages` reliably, then a print that tells they all arrived, and
-// exchanges until it did (the connection subscribes to prints).
-Traffic deliver(tfnet::Connection &connection, fake::Server &server, const std::vector<Message> &messages) {
-	connection.subscriptions().prints = true;
-	for (const Message &message : messages) {
-		server.queue(message);
-	}
-	server.queue(PrintMessage{"delivered"});
-	return exchange_until(connection, server, [](const Traffic &traffic) {
-		for (const tfnet::PrintEvent *print : traffic.events_of<tfnet::PrintEvent>()) {
-			if (print->text == "delivered") {
-				return true;
-			}
-		}
-		return false;
-	});
-}
-
-ServerInfoMessage server_info() {
-	ServerInfoMessage info;
-	info.protocol = static_cast<std::int16_t>(kNetworkProtocol);
-	info.server_count = kServerCount;
-	info.is_hltv = true;
-	info.is_dedicated = true;
-	info.max_classes = 1;
-	info.max_clients = 24;
-	info.tick_interval = 0.015f;
-	info.os = 'l';
-	info.game_dir = "tf";
-	info.map_name = "cp_fake";
-	info.host_name = "fake server";
-	return info;
-}
-
-// The signon as a server sends it, up to the first full frame.
-Traffic sign_on(tfnet::Connection &connection, fake::Server &server) {
-	server.queue(server_info());
-	server.queue(SignonStateMessage{SignonState::New, kServerCount});
-	server.queue(SignonStateMessage{SignonState::PreSpawn, kServerCount});
-	server.queue(SignonStateMessage{SignonState::Spawn, kServerCount});
-	server.queue(NetTickMessage{kFirstTick, 0.015f, 0.0f});
-	PacketEntitiesContent full_update;
-	full_update.max_entries = 1;
-	server.queue(encode_packet_entities(*server_tables(), full_update));
-	return exchange_until(
-		connection, server, [](const Traffic &traffic) { return !traffic.events_of<tfnet::InGameEvent>().empty(); });
 }
 
 // The game event list of two events without keys, ids 1 and 2.
@@ -184,16 +74,6 @@ std::vector<std::string> names_of(const Traffic &traffic) {
 		names.push_back(report->name);
 	}
 	return names;
-}
-
-// A ShowMenu part: valid keys, display time, more to come, text.
-UserMessageData menu_part(const std::string &text, bool more) {
-	BitWriter data;
-	data.write_u16(0x3);
-	data.write_u8(0xFF);  // -1: until chosen
-	data.write_u8(more ? 1 : 0);
-	data.write_string(text);
-	return UserMessageData{UserMessageNames::team_fortress_2().find("ShowMenu"), data.stream()};
 }
 
 std::vector<std::string> menus_of(const Traffic &traffic) {
@@ -394,4 +274,365 @@ TEST(connection_waits_longer_for_a_silent_server_during_signon) {
 	CHECK(connection.phase() == tfnet::Phase::Signon);
 	sign_on(connection, server);
 	CHECK(connection.phase() == tfnet::Phase::InGame);
+}
+
+// ---------------------------------------------------------------- LAN guard
+
+TEST(lan_guard_knows_the_private_addresses) {
+	using tfnet::detail::is_private_ipv4;
+	using tfnet::detail::is_private_ipv6;
+	for (const std::array<std::uint8_t, 4> &address :
+		std::vector<std::array<std::uint8_t, 4>>{{127, 0, 0, 1}, {10, 1, 0, 36}, {172, 16, 0, 1}, {172, 31, 255, 255},
+			{192, 168, 1, 10}, {169, 254, 0, 1}, {100, 64, 0, 1}, {100, 127, 255, 255}}) {
+		CHECK(is_private_ipv4(address));
+	}
+	for (const std::array<std::uint8_t, 4> &address : std::vector<std::array<std::uint8_t, 4>>{{8, 8, 8, 8},
+			 {172, 15, 0, 1}, {172, 32, 0, 1}, {192, 169, 0, 1}, {100, 63, 0, 1}, {100, 128, 0, 1}, {192, 0, 2, 1}}) {
+		CHECK(!is_private_ipv4(address));
+	}
+	const std::array<std::uint8_t, 16> loopback = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+	const std::array<std::uint8_t, 16> unique_local = {0xFD, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+	const std::array<std::uint8_t, 16> link_local = {0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+	const std::array<std::uint8_t, 16> mapped_private = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 10, 0, 0, 1};
+	const std::array<std::uint8_t, 16> mapped_public = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 8, 8, 8, 8};
+	const std::array<std::uint8_t, 16> global = {0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+	const std::array<std::uint8_t, 16> unspecified = {};
+	CHECK(is_private_ipv6(loopback) && is_private_ipv6(unique_local) && is_private_ipv6(link_local) &&
+		is_private_ipv6(mapped_private));
+	CHECK(!is_private_ipv6(mapped_public) && !is_private_ipv6(global) && !is_private_ipv6(unspecified));
+}
+
+// Refused before anything is sent: nothing listens at the address.
+TEST(player_is_refused_an_address_that_is_not_private) {
+	tfnet::ConnectOptions options;
+	options.kind = tfnet::ConnectionKind::Player;
+	options.address = "192.0.2.1:27015";
+	options.version = "1";
+	options.send_tables = server_tables();
+	options.connect_timeout = 200ms;
+	try {
+		tfnet::Connection connection(options);
+		CHECK(false);
+	} catch (const tfnet::Error &error) {
+		CHECK(error.kind() == tfnet::ErrorKind::Rejected);
+		CHECK(std::string(error.what()).find("no private address") != std::string::npos);
+		CHECK(std::string(error.what()).find("sv_lan 1") != std::string::npos);
+	}
+	// A spectator is not guarded: it waits for an answer that never comes,
+	// or finds no route to the address (a host without a network).
+	options.kind = tfnet::ConnectionKind::Spectator;
+	try {
+		tfnet::Connection connection(options);
+		CHECK(false);
+	} catch (const tfnet::Error &error) {
+		CHECK(error.kind() == tfnet::ErrorKind::Timeout || error.kind() == tfnet::ErrorKind::Network);
+	}
+}
+
+TEST(player_is_refused_a_secure_server) {
+	fake::Server server(AuthProtocol::Steam, fake::Security::Secure);
+	server.accept();
+	try {
+		tfnet::Connection connection(player_options_for(server));
+		CHECK(false);
+	} catch (const tfnet::Error &error) {
+		CHECK(error.kind() == tfnet::ErrorKind::Rejected);
+		CHECK(std::string(error.what()).find("secure server") != std::string::npos);
+		CHECK(std::string(error.what()).find("sv_lan 1") != std::string::npos);
+	}
+	server.stop();
+	CHECK(!server.join());  // the connect was never sent
+}
+
+// The SteamID and the secure byte come together: without them the challenge
+// does not tell, which counts as secure.
+TEST(player_is_refused_a_server_whose_challenge_does_not_tell_whether_it_is_secure) {
+	fake::Server server(AuthProtocol::Steam, fake::Security::Unknown);
+	server.accept();
+	try {
+		tfnet::Connection connection(player_options_for(server));
+		CHECK(false);
+	} catch (const tfnet::Error &error) {
+		CHECK(error.kind() == tfnet::ErrorKind::Rejected);
+		CHECK(std::string(error.what()).find("does not tell whether the server is secure") != std::string::npos);
+	}
+	server.stop();
+	CHECK(!server.join());  // the connect was never sent
+}
+
+TEST(player_joins_a_server_on_sv_lan_1_with_its_password) {
+	fake::Server server(AuthProtocol::Steam);
+	tfnet::ConnectOptions options = player_options_for(server);
+	options.password = "secret";
+	tfnet::Connection connection = connect(server, options);
+	CHECK(server.connect_request().password == "secret");
+	CHECK(server.connect_request().auth_protocol() == AuthProtocol::Steam);
+	sign_on(connection, server);
+	CHECK(connection.phase() == tfnet::Phase::InGame);
+}
+
+// --------------------------------------------------------------- cvar queries
+
+namespace {
+
+std::vector<const RespondCvarValueMessage *> responses_of(const Traffic &traffic) {
+	return traffic.messages_of<RespondCvarValueMessage>();
+}
+
+// Queries the cvars, cookie 1 up, and exchanges until the answers to all but
+// the unanswered ones arrived.
+Traffic query_cvars(
+	tfnet::Connection &connection, fake::Server &server, const std::vector<std::string> &names, std::size_t answered) {
+	std::vector<Message> queries;
+	for (std::size_t i = 0; i < names.size(); ++i) {
+		queries.emplace_back(GetCvarValueMessage{static_cast<std::int32_t>(i + 1), names[i]});
+	}
+	const Traffic delivered = deliver(connection, server, queries);
+	return exchange_until(
+		connection, server, [&](const Traffic &traffic) { return responses_of(traffic).size() >= answered; },
+		delivered);
+}
+
+}  // namespace
+
+TEST(connection_answers_cvar_queries_from_its_answers_and_user_info) {
+	fake::Server server;
+	tfnet::ConnectOptions options = options_for(server);
+	options.user_info["cl_interp"] = "0.1";
+	options.cvar_answers["sv_cheats"] = std::string("0");
+	options.cvar_answers["cl_interp"] = std::string("0.05");  // before user info
+	options.cvar_answers["status"] = tfnet::CvarStatus::NotValid;
+	options.cvar_answers["sv_password"] = tfnet::CvarStatus::Protected;
+	options.cvar_answers["mat_dxlevel"] = tfnet::CvarStatus::Unanswered;
+	tfnet::Connection connection = connect(server, options);
+	sign_on(connection, server);
+	connection.subscriptions().cvar_queries = true;
+	const Traffic traffic = query_cvars(connection, server,
+		{"sv_cheats", "cl_interp", "cl_updaterate", "status", "sv_password", "mat_dxlevel", "unknown"}, 6);
+	const auto responses = responses_of(traffic);
+	CHECK_EQUAL(responses.size(), 6u);
+	const auto response = [&](const std::string &name) -> const RespondCvarValueMessage * {
+		for (const RespondCvarValueMessage *found : responses) {
+			if (found->name == name) {
+				return found;
+			}
+		}
+		return nullptr;
+	};
+	CHECK(response("sv_cheats") && response("sv_cheats")->status == CvarQueryStatus::ValueIntact &&
+		response("sv_cheats")->value == "0" && response("sv_cheats")->cookie == 1);
+	CHECK(response("cl_interp") && response("cl_interp")->value == "0.05");
+	CHECK(response("cl_updaterate") && response("cl_updaterate")->status == CvarQueryStatus::ValueIntact &&
+		response("cl_updaterate")->value == "66");
+	CHECK(response("status") && response("status")->status == CvarQueryStatus::NotACvar);
+	CHECK(response("sv_password") && response("sv_password")->status == CvarQueryStatus::CvarProtected);
+	CHECK(response("unknown") && response("unknown")->status == CvarQueryStatus::CvarNotFound);
+	CHECK(response("mat_dxlevel") == nullptr);
+	// Every query is reported with its answer, also the unanswered one.
+	const auto queries = traffic.events_of<tfnet::CvarQueryEvent>();
+	CHECK_EQUAL(queries.size(), 7u);
+	CHECK(queries.size() == 7 && queries[0]->name == "sv_cheats" && queries[0]->cookie == 1 &&
+		queries[0]->answer == tfnet::CvarAnswer(std::string("0")));
+	CHECK(queries.size() == 7 && queries[5]->name == "mat_dxlevel" &&
+		queries[5]->answer == tfnet::CvarAnswer(tfnet::CvarStatus::Unanswered));
+	CHECK(queries.size() == 7 && queries[6]->answer == tfnet::CvarAnswer(tfnet::CvarStatus::NotFound));
+}
+
+TEST(connection_changes_a_cvar_answer_while_connected) {
+	fake::Server server;
+	tfnet::Connection connection = connect(server, options_for(server));
+	sign_on(connection, server);
+	CHECK(fails_with(
+		tfnet::ErrorKind::Argument, [&] { connection.set_cvar_answer("sv_cheats", std::string("a\0b", 3)); }));
+	connection.set_cvar_answer("sv_cheats", std::string("1"));
+	Traffic traffic = query_cvars(connection, server, {"sv_cheats"}, 1);
+	CHECK(responses_of(traffic).size() == 1 && responses_of(traffic).front()->value == "1");
+	CHECK(traffic.events_of<tfnet::CvarQueryEvent>().empty());  // not subscribed
+	connection.set_cvar_answer("sv_cheats", tfnet::CvarStatus::Protected);
+	traffic = query_cvars(connection, server, {"sv_cheats"}, 1);
+	CHECK(responses_of(traffic).size() == 1 && responses_of(traffic).front()->status == CvarQueryStatus::CvarProtected);
+}
+
+// ------------------------------------------------------------ own entity
+
+namespace {
+
+// The indices of the entities of the frames reported.
+std::vector<int> frame_indices(const Traffic &traffic) {
+	std::vector<int> indices;
+	for (const tfnet::EntityFrameEvent *frame : traffic.events_of<tfnet::EntityFrameEvent>()) {
+		for (const tfnet::EntityReport &entity : frame->entities) {
+			indices.push_back(entity.index);
+		}
+	}
+	return indices;
+}
+
+}  // namespace
+
+TEST(player_selects_its_own_entity_across_level_changes) {
+	fake::Server server(AuthProtocol::Steam);
+	tfnet::Connection connection = connect(server, player_options_for(server));
+	connection.subscriptions().entities.insert(tfnet::EntitySelector::self());
+	Traffic traffic = sign_on(connection, server, server_info(2));
+	CHECK(frame_indices(traffic) == std::vector<int>({3}));
+	// The level change: the signon again, with another slot.
+	ServerInfoMessage next_map = server_info(4);
+	next_map.server_count = kServerCount + 1;
+	server.queue(SignonStateMessage{SignonState::ChangeLevel, kServerCount});
+	server.queue(SignonStateMessage{SignonState::Connected, -1});
+	server.queue(next_map);
+	server.queue(SignonStateMessage{SignonState::New, kServerCount + 1});
+	server.queue(SignonStateMessage{SignonState::PreSpawn, kServerCount + 1});
+	server.queue(SignonStateMessage{SignonState::Spawn, kServerCount + 1});
+	server.queue(NetTickMessage{kFirstTick + 10, 0.015f, 0.0f});
+	PacketEntitiesContent full_update;
+	full_update.max_entries = 1;
+	server.queue(encode_packet_entities(*server_tables(), full_update));
+	traffic = exchange_until(
+		connection, server, [](const Traffic &sent) { return !sent.events_of<tfnet::InGameEvent>().empty(); });
+	CHECK(!traffic.events_of<tfnet::LevelChangeEvent>().empty());
+	CHECK(frame_indices(traffic) == std::vector<int>({5}));
+}
+
+TEST(spectator_has_no_entity_of_its_own) {
+	fake::Server server;
+	tfnet::Connection connection = connect(server, options_for(server));
+	connection.subscriptions().entities.insert(tfnet::EntitySelector::self());
+	CHECK(fails_with(tfnet::ErrorKind::State, [&] { connection.poll(0ms); }));
+	CHECK(connection.phase() == tfnet::Phase::Signon);
+}
+
+// ----------------------------------------------------------------- menus
+
+TEST(connection_reads_the_items_of_a_menu) {
+	fake::Server server;
+	tfnet::Connection connection = connect(server, options_for(server));
+	sign_on(connection, server);
+	connection.subscriptions().menus = true;
+	const std::uint16_t keys = (1u << 0) | (1u << 9);  // keys 1 and 0
+	const Traffic traffic = deliver(
+		connection, server, {menu_part("Vote\n->1. Yes\n2. No\n \n", true), menu_part("->0. Exit\n", false, keys)});
+	const auto menus = traffic.events_of<tfnet::MenuEvent>();
+	CHECK(menus.size() == 1);
+	if (menus.size() != 1) {
+		return;
+	}
+	CHECK(menus.front()->text == "Vote\n->1. Yes\n2. No\n \n->0. Exit\n" && menus.front()->keys == keys);
+	const std::vector<tfnet::MenuItem> &items = menus.front()->items;
+	CHECK(items.size() == 3);
+	if (items.size() != 3) {
+		return;
+	}
+	CHECK(items[0].key == 1 && items[0].text == "Yes" && items[0].selectable);
+	CHECK(items[1].key == 2 && items[1].text == "No" && !items[1].selectable);
+	CHECK(items[2].key == 0 && items[2].text == "Exit" && items[2].selectable);
+}
+
+// --------------------------------------------------------------- silence
+
+TEST(connection_sends_nothing_while_silent) {
+	fake::Server server;
+	tfnet::ConnectOptions options = options_for(server);
+	options.timeout = 100ms;
+	tfnet::Connection connection = connect(server, options);
+	sign_on(connection, server);
+	CHECK(fails_with(tfnet::ErrorKind::Argument, [&] { connection.silence(0ms); }));
+	CHECK(fails_with(tfnet::ErrorKind::Argument, [&] { connection.silence(tfnet::kMaxDuration + 1ms); }));
+	connection.silence(400ms);
+	const Clock::time_point silent_since = Clock::now();
+	server.receive(20ms);  // what was sent before
+	// The server stays silent too, longer than the timeout: the client's own
+	// silence does not count.
+	std::vector<ClientMessage> sent;
+	while (Clock::now() - silent_since < 350ms) {
+		for (const tfnet::Event &event : connection.poll(10ms)) {
+			CHECK(!std::holds_alternative<tfnet::DisconnectedEvent>(event));
+		}
+		for (ClientMessage &message : server.receive(0ms)) {
+			sent.push_back(std::move(message));
+		}
+	}
+	CHECK(sent.empty());
+	CHECK(connection.phase() == tfnet::Phase::InGame);
+	// Then it carries on.
+	const Traffic traffic = exchange_until(
+		connection, server, [](const Traffic &after) { return !after.messages_of<NetTickMessage>().empty(); });
+	CHECK(!traffic.messages_of<NetTickMessage>().empty());
+	CHECK(connection.phase() == tfnet::Phase::InGame);
+}
+
+// What the server sends during the silence is handled, its answer goes out
+// once the silence ends, and the timeout counts from there.
+TEST(connection_answers_after_its_silence_and_times_out_from_its_end) {
+	fake::Server server;
+	tfnet::ConnectOptions options = options_for(server);
+	options.timeout = 100ms;
+	tfnet::Connection connection = connect(server, options);
+	sign_on(connection, server);
+	connection.subscriptions().cvar_queries = true;
+	connection.silence(300ms);
+	const Clock::time_point silence_ends = Clock::now() + 300ms;
+	server.receive(20ms);  // what was sent before
+	server.queue(GetCvarValueMessage{1, "sv_cheats"});
+	server.transmit();  // the server's last packet
+	Traffic traffic;
+	std::optional<Clock::time_point> answered_at;
+	while (connection.phase() != tfnet::Phase::Disconnected && Clock::now() < silence_ends + 5s) {
+		for (tfnet::Event &event : connection.poll(10ms)) {
+			CHECK(!std::holds_alternative<tfnet::CvarQueryEvent>(event) || Clock::now() < silence_ends);
+			traffic.events.push_back(std::move(event));
+		}
+		for (ClientMessage &message : server.receive(0ms)) {
+			if (std::holds_alternative<RespondCvarValueMessage>(message) && !answered_at) {
+				answered_at = Clock::now();
+			}
+			traffic.messages.push_back(std::move(message));
+		}
+	}
+	const Clock::time_point ended_at = Clock::now();
+	CHECK(traffic.events_of<tfnet::CvarQueryEvent>().size() == 1);
+	CHECK(answered_at && *answered_at >= silence_ends);
+	const auto ended = traffic.events_of<tfnet::DisconnectedEvent>();
+	CHECK(ended.size() == 1 && ended.front()->cause == tfnet::DisconnectCause::Timeout);
+	CHECK(ended_at >= silence_ends + 100ms);
+}
+
+TEST(connection_sends_no_disconnect_while_silent) {
+	fake::Server server;
+	tfnet::Connection connection = connect(server, options_for(server));
+	sign_on(connection, server);
+	connection.silence(1s);
+	server.receive(20ms);  // what was sent before
+	connection.disconnect();
+	const std::vector<tfnet::Event> events = connection.poll(0ms);
+	const auto *ended = events.empty() ? nullptr : std::get_if<tfnet::DisconnectedEvent>(&events.back());
+	CHECK(ended != nullptr && ended->cause == tfnet::DisconnectCause::Local);
+	CHECK(server.receive(100ms).empty());
+	CHECK(fails_with(tfnet::ErrorKind::State, [&] { connection.silence(100ms); }));
+}
+
+// --------------------------------------------------------------- controls
+
+TEST(player_keeps_a_pending_impulse_and_weapon_select_until_a_user_command_carries_them) {
+	fake::Server server(AuthProtocol::Steam);
+	tfnet::Connection connection = connect(server, player_options_for(server));
+	sign_on(connection, server);
+	server.receive(20ms);  // the user commands sent before
+	tfnet::Controls select;
+	select.impulse = 201;
+	select.weapon_select = 7;
+	connection.set_controls(select);
+	tfnet::Controls attack;
+	attack.buttons = Button::Attack;
+	connection.set_controls(attack);
+	const Traffic traffic =
+		exchange_until(connection, server, [](const Traffic &sent) { return new_commands_of(sent).size() >= 2; });
+	const std::vector<UserCommand> commands = new_commands_of(traffic);
+	CHECK(commands.size() >= 2);
+	if (commands.size() < 2) {
+		return;
+	}
+	CHECK(commands[0].impulse == 201 && commands[0].weapon_select == 7 && commands[0].buttons == Button::Attack);
+	CHECK(commands[1].impulse == 0 && commands[1].weapon_select == 0 && commands[1].buttons == Button::Attack);
 }

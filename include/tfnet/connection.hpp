@@ -30,7 +30,9 @@ enum class ConnectionKind : std::uint8_t {
 	// A SourceTV spectator on SourceTV's port (tv_port).
 	Spectator,
 	// A player on the game port. Its connect carries a made-up Steam ticket,
-	// which only a server on sv_lan 1 accepts.
+	// which only a server that does not check tickets accepts (sv_lan 1). A
+	// player only connects to a private address whose challenge says the
+	// server is not secure (the LAN guard; see Connection).
 	Player,
 };
 
@@ -47,6 +49,21 @@ enum class Phase : std::uint8_t {
 
 const char *to_string(Phase phase) noexcept;
 
+// How a cvar query is answered when not with a value (the engine's
+// EQueryCvarValueStatus), or that it is not answered at all.
+enum class CvarStatus : std::uint8_t {
+	NotFound,  // no cvar of that name
+	NotValid,  // a console command of that name, no cvar
+	Protected,  // a cvar the server may not query (FCVAR_SERVER_CAN_NOT_QUERY)
+	Unanswered,  // no answer at all, as from a client that does not reply
+};
+
+// "not_found", "not_valid", "protected", "unanswered".
+const char *to_string(CvarStatus status) noexcept;
+
+// The answer to a server's query of a cvar: its value, or a status.
+using CvarAnswer = std::variant<std::string, CvarStatus>;
+
 // The longest timeout and statistics interval a connection takes.
 inline constexpr std::chrono::milliseconds kMaxDuration = std::chrono::hours(24);
 // How long the server may stay silent during a signon at least
@@ -61,6 +78,9 @@ struct ConnectOptions {
 	// address.
 	std::string address;
 	std::string name = "tfnet";
+	// The server's password (sv_password; tv_password for SourceTV), sent in
+	// the connect; "" for none.
+	std::string password;
 	// The game version to connect with; asked of the server (A2S_INFO) when
 	// not given. The server refuses another version.
 	std::optional<std::string> version;
@@ -72,11 +92,15 @@ struct ConnectOptions {
 	std::shared_ptr<const tfdemo::SendTableRegistry> send_tables;
 	// Player only: the SteamID the server sees.
 	std::uint64_t steam_id = 76561197960265729ull;
-	// The client cvars (FCVAR_USERINFO) the connection sends at every signon
-	// and answers the server's cvar queries with; cl_cmdrate also sets how
-	// often packets go out. Defaults: rate 1048576, cl_updaterate 66,
-	// cl_cmdrate 66, cl_interp_ratio 2, cl_interp 0.
+	// The client cvars (FCVAR_USERINFO) the connection sends at every signon;
+	// cl_cmdrate also sets how often packets go out. Defaults: rate 1048576,
+	// cl_updaterate 66, cl_cmdrate 66, cl_interp_ratio 2, cl_interp 0.
 	std::map<std::string, std::string> user_info;
+	// The answers to the server's cvar queries, by cvar name. A cvar without
+	// an answer here is answered with its user_info value, and one that is
+	// neither with CvarStatus::NotFound. Connection::set_cvar_answer changes
+	// them while connected.
+	std::map<std::string, CvarAnswer> cvar_answers;
 	// What the state decodes (tfdemo::ParseOptions).
 	tfdemo::ParseOptions parse_options;
 	// How long the handshake may take, and how long the server may stay
@@ -94,12 +118,24 @@ std::shared_ptr<const tfdemo::SendTableRegistry> read_send_tables(const std::str
 
 // ------------------------------------------------------------ subscriptions
 
-// An entity to report in every frame: by index, or every entity of a class.
+// The selector of a player's own entity (EntitySelector::self).
+struct OwnEntity {
+	bool operator==(const OwnEntity &) const { return true; }
+	bool operator<(const OwnEntity &) const { return false; }
+};
+
+// An entity to report in every frame: by index, every entity of a class, or
+// a player's own entity.
 struct EntitySelector {
-	std::variant<int, std::string> entity;
+	std::variant<int, std::string, OwnEntity> entity;
 
 	static EntitySelector index(int entity_index) { return EntitySelector{entity_index}; }
 	static EntitySelector of_class(std::string class_name) { return EntitySelector{std::move(class_name)}; }
+	// The player's own entity: its player slot + 1, as the server info of
+	// every signon tells it, so that it follows the slot across level
+	// changes. Reported like an entity selected by index. Players only:
+	// poll() refuses it for a spectator with an Error of kind State.
+	static EntitySelector self() { return EntitySelector{OwnEntity{}}; }
 	bool operator==(const EntitySelector &other) const { return entity == other.entity; }
 	bool operator<(const EntitySelector &other) const { return entity < other.entity; }
 };
@@ -124,6 +160,7 @@ struct Subscriptions {
 	bool menus = false;  // MenuEvent: menus (ShowMenu) once complete
 	bool convars = false;  // ConVarsEvent: cvars the server sets (net_SetConVar)
 	bool prints = false;  // PrintEvent: console text of the server (svc_Print)
+	bool cvar_queries = false;  // CvarQueryEvent: the server's cvar queries and their answers
 	// StatsEvent: the statistics this often, above 0 and at most
 	// kMaxDuration (poll() refuses another interval).
 	std::optional<std::chrono::milliseconds> stats_interval;
@@ -213,13 +250,24 @@ struct ChatEvent {
 	tfdemo::ChatLine line;
 };
 
+// An item of a menu: a line of its text that starts with a key, as
+// SourceMod's radio menus write them ("->1. text" for an item that can be
+// chosen, "1. text" for one that cannot).
+struct MenuItem {
+	int key = 0;  // 1 to 9, 0 for the tenth
+	std::string text;  // after the key's "N. "
+	bool selectable = false;  // its key is in the menu's keys
+};
+
 // A menu (ShowMenu): its text joined from its parts, the keys that choose
-// an item (bit 0 for key 1 up to bit 9 for key 0) and how long it shows.
+// an item (bit 0 for key 1 up to bit 9 for key 0), how long it shows, and
+// the items read from its text in the order of their lines.
 struct MenuEvent {
 	tfdemo::ServerTick tick = 0;
 	std::string text;
 	std::uint16_t keys = 0;
 	int display_seconds = 0;  // -1 until it is chosen or replaced
+	std::vector<MenuItem> items;
 };
 
 struct ConVarsEvent {
@@ -250,8 +298,17 @@ struct StatsEvent {
 	Stats stats;
 };
 
+// The server queried a cvar (SVC_GetCvarValue), and how the connection
+// answered it (CvarStatus::Unanswered: it did not).
+struct CvarQueryEvent {
+	tfdemo::ServerTick tick = 0;
+	std::string name;
+	std::int32_t cookie = 0;  // the query's, sent back with the answer
+	CvarAnswer answer;
+};
+
 using Event = std::variant<ServerInfoEvent, InGameEvent, LevelChangeEvent, DisconnectedEvent, EntityFrameEvent,
-	GameEventReport, UserMessageEvent, ChatEvent, MenuEvent, ConVarsEvent, PrintEvent, StatsEvent>;
+	GameEventReport, UserMessageEvent, ChatEvent, MenuEvent, ConVarsEvent, PrintEvent, StatsEvent, CvarQueryEvent>;
 
 // What a player does: the buttons it holds, where it looks and how it
 // moves. Movement follows the movement buttons unless set.
@@ -261,7 +318,12 @@ struct Controls {
 	// Forward, side and up movement; derived from Forward, Back, MoveLeft
 	// and MoveRight (450 units) when not set.
 	std::optional<tfdemo::Vector> movement;
+	// An impulse, sent once: it stays pending until a user command carried
+	// it, and a later set_controls() with 0 keeps it (another value replaces
+	// it). 0 for none.
 	std::uint8_t impulse = 0;
+	// The entity index of a weapon to switch to, sent once and kept pending
+	// as the impulse is. 0 for none.
 	int weapon_select = 0;
 };
 
@@ -276,6 +338,17 @@ public:
 	// Argument for options that cannot work (no send tables, user info that
 	// does not fit net_SetConVar, a timeout of 0 or less or above
 	// kMaxDuration, a spectator on a game port or a player on SourceTV's).
+	//
+	// The LAN guard, always on: a player connects only to a private address
+	// (IPv4 loopback, 10/8, 172.16/12, 192.168/16, 169.254/16 and
+	// 100.64/10; IPv6 ::1, fc00::/7 and fe80::/10), chosen among the
+	// addresses the name resolves to before anything is sent, and only when
+	// the server's challenge says it is not secure (not VAC secured),
+	// checked before the connect is sent; a challenge that does not tell
+	// counts as secure. A server on sv_lan 1 always says it is not secure;
+	// one on sv_lan 0 says so with -insecure or before its Steam logon, and
+	// then gets the connect and refuses the made-up ticket. Otherwise an
+	// Error of kind Rejected that names the failed condition.
 	explicit Connection(ConnectOptions options);
 	~Connection();
 	Connection(Connection &&) noexcept;
@@ -290,7 +363,8 @@ public:
 	// While connected it does not throw: a failure ends the connection with a
 	// DisconnectedEvent. Once that was returned, an Error of kind State. An
 	// Error of kind Argument, before anything is done, for a stats_interval
-	// set outside what subscribe_stats() takes.
+	// set outside what subscribe_stats() takes; State for
+	// EntitySelector::self() subscribed on a spectator.
 	std::vector<Event> poll(std::chrono::milliseconds timeout);
 
 	Phase phase() const noexcept;
@@ -309,8 +383,24 @@ public:
 	// such as "say hello" or "status"; sent reliably with the next packet.
 	// An Error of kind Argument for a command with a NUL.
 	void send_command(const std::string &command);
-	// Player only: what the player does from the next user command on.
+	// Player only (an Error of kind State for a spectator): what the player
+	// does from the next user command on. An impulse or a weapon select
+	// still pending is kept when `controls` has none (Controls::impulse,
+	// Controls::weapon_select). An Error of
+	// kind Argument for a weapon select that is no entity index.
 	void set_controls(const Controls &controls);
+	// The answer to the server's queries of a cvar from now on, in place of
+	// the one ConnectOptions::cvar_answers gave. An Error of kind Argument
+	// for a name or value with a NUL.
+	void set_cvar_answer(const std::string &name, CvarAnswer answer);
+	// Sends nothing at all for `duration` from now (no packet, so neither
+	// NET_Tick nor user commands nor the last packet of a disconnect), then
+	// carries on as before with what was queued meanwhile. poll() goes on
+	// receiving, and the server's silence counts only from the end of it.
+	// Another call starts the silence again for its own duration. An Error
+	// of kind Argument for a duration of 0 or less or above kMaxDuration,
+	// State once disconnected.
+	void silence(std::chrono::milliseconds duration);
 	// Ends the connection, telling the server; a DisconnectedEvent of cause
 	// Local comes with the next poll().
 	void disconnect(const std::string &reason = "Disconnect by user.");

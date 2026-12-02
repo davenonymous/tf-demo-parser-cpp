@@ -84,7 +84,8 @@ See [c-api/overview.md](c-api/overview.md).
 
 ## Live connections
 
-libtfnet and tfsourcetv ([cpp/network.md](cpp/network.md), [tfsourcetv.md](tfsourcetv.md)) connect as the
+libtfnet, tfsourcetv and tfplayer ([cpp/network.md](cpp/network.md), [tfsourcetv.md](tfsourcetv.md),
+[tfplayer.md](tfplayer.md)) connect as the
 game's client does, with these limits:
 
 - **Send tables from a demo.** A connection needs the send tables of a demo of the same server build. SourceTV
@@ -92,10 +93,14 @@ game's client does, with these limits:
   `_ST_m_ConditionData` outgrows the 4096-byte buffer the engine writes each table into, so the server sends
   it cut short. The engine's own client cannot read them either.
 - **Players only on `sv_lan 1`.** A player's connect carries a made-up Steam ticket; a server that
-  authenticates with Steam refuses it.
-- **No passwords.** Neither `sv_password` nor `tv_password` can be given.
-- **No voice, no files.** Voice is neither sent nor decoded (Steam voice needs a codec library), and file
-  requests of the server (sprays) are denied.
+  authenticates with Steam refuses it. The LAN guard, which cannot be turned off, checks what it can: a player
+  connects only to a private address whose challenge says the server is not secure
+  ([cpp/network.md](cpp/network.md#the-lan-guard)). A server on `sv_lan 0` that says so (`-insecure`, or before
+  its Steam logon) passes the guard and rejects the ticket.
+- **No passwords in tfsourcetv.** libtfnet sends one (`ConnectOptions::password`), but the tool takes none;
+  tfplayer does (`--password`).
+- **No voice, no files.** Voice is neither sent nor decoded (Steam voice needs a codec library), so tfplayer
+  neither speaks nor reports what others say, and file requests of the server (sprays) are denied.
 - **No SourceTV relays, no Steam datagram relay.** The connection is plain UDP to one address.
 - **No compression of outgoing data.** What libtfnet sends is never compressed; what it receives may be.
 - **One thread.** A connection belongs to one thread, and it only works while `poll()` is called: a client

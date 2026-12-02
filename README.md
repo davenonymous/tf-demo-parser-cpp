@@ -7,8 +7,8 @@
 **libtfdemo** reads and writes Team Fortress 2 demo files (`.dem`), both SourceTV and client demos. It is a
 C++17 library without dependencies, with a C API for other languages and a command line tool, `tfdemo`, that
 prints what a demo contains as JSON. Its companion **libtfnet** connects to a live server as a SourceTV
-spectator or as a player and keeps the same state a demo gives, with the tool `tfsourcetv` that prints what a
-spectator is sent.
+spectator or as a player and keeps the same state a demo gives, with the tools `tfsourcetv`, which prints what a
+spectator is sent, and `tfplayer`, a headless test player for LAN servers.
 
 Use it to get the scores of a match, to follow players, projectiles and buildings tick by tick, to find
 moments worth a closer look, or to edit a demo and write it back: anonymized for sharing, with chat removed,
@@ -77,6 +77,7 @@ BLU 1	blue	25 kills
 |---|---|
 | The `tfdemo` tool | Quick looks into a demo, and scripts with jq or any JSON reader. |
 | The `tfsourcetv` tool | Watching a live server's SourceTV from tests and scripts, as JSON lines. |
+| The `tfplayer` tool | A headless player on a LAN server (`sv_lan 1`) for tests: joins, moves, runs commands, as JSON lines. |
 | C++ | The full API: every event and entity, analysis, and writing demos. |
 | C | Other languages, through their C foreign function interface. Reading, the game state, the summary, re-encoding, the pose splice and the entity encoder. |
 
@@ -95,6 +96,7 @@ tfdemo events player_death match.dem     # every kill, as JSON lines
 tfdemo gamestate 20000 match.dem         # everyone's position, health and class at demo tick 20000
 tfdemo anonymize match.dem shared.dem    # a copy without the players' identities
 tfsourcetv 192.168.1.10:27020 --tables server.dem --seconds 60 --event player_death   # a live server's kills
+tfplayer 192.168.1.10:27015 --tables server.dem --team red --class soldier hold:forward:1000 quit   # a test player
 ```
 
 ### From C++
@@ -165,6 +167,7 @@ int main(void) {
 | [Concepts](docs/concepts.md) | What is inside a demo: frames, ticks, entities, tables, events. Start here if demos are new to you. |
 | [The tfdemo tool](docs/cli.md) | Every command with its output, and recipes with jq. |
 | [The tfsourcetv tool](docs/tfsourcetv.md) | Watching a server's SourceTV: options, commands, output, exit codes. |
+| [The tfplayer tool](docs/tfplayer.md) | A test player on a LAN server: options, commands, output, exit codes. |
 | [Examples](docs/examples.md) | Complete programs for common tasks. |
 | **C++** | |
 | [Reading a demo](docs/cpp/reading.md) | The parser, handlers, stepping, the parser state, errors. |
@@ -186,7 +189,7 @@ int main(void) {
 | [Limitations](docs/limitations.md) | What the library does not do. |
 | [Differences from tf-demo-parser](docs/differences.md) | Where and why libtfdemo decodes differently. |
 | [The demo format](docs/format.md) | Findings about how Team Fortress 2 writes demos. |
-| [JSON Schemas](docs/schema/) | The schema of every `tfdemo` command's output, and of `tfsourcetv`'s. |
+| [JSON Schemas](docs/schema/) | The schema of every `tfdemo` command's output, and of `tfsourcetv`'s and `tfplayer`'s. |
 | [Glossary](CONTEXT.md) | The project's terms. |
 
 The headers in `include/tfdemo/`, `include/tfnet/`, `include/tfdemo.h` and `include/tfnet.h` document every

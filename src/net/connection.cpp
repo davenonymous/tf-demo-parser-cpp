@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <random>
+#include <string_view>
 
 #include "socket.hpp"
 #include "tfdemo/connectionless.hpp"
@@ -90,6 +91,29 @@ std::uint32_t random_challenge() {
 	return ((device() & 0x0FFFu) << 16) | (device() & 0xFFFFu);
 }
 
+// The items of a menu's text: the lines that start with "->N. " or "N. ",
+// as SourceMod's radio menus write them (CRadioDisplay::DrawItem).
+std::vector<MenuItem> menu_items_of(const std::string &text, std::uint16_t keys) {
+	std::vector<MenuItem> items;
+	std::size_t start = 0;
+	while (start < text.size()) {
+		const std::size_t end = std::min(text.find('\n', start), text.size());
+		std::string_view line = std::string_view(text).substr(start, end - start);
+		start = end + 1;
+		if (line.substr(0, 2) == "->") {
+			line.remove_prefix(2);
+		}
+		const bool numbered = line.size() >= 3 && line[0] >= '0' && line[0] <= '9' && line.substr(1, 2) == ". ";
+		if (!numbered) {
+			continue;  // the title, or a line of text
+		}
+		const int key = line[0] - '0';
+		const int bit = key == 0 ? 9 : key - 1;
+		items.push_back(MenuItem{key, std::string(line.substr(3)), (keys & (1u << bit)) != 0});
+	}
+	return items;
+}
+
 // The ShowMenu user message: valid keys, display time, more parts to come, text.
 struct MenuPart {
 	std::uint16_t keys = 0;
@@ -130,7 +154,9 @@ public:
 		if (part.more) {
 			return std::nullopt;
 		}
-		return MenuEvent{tick, std::exchange(text_, {}), part.keys, part.display_seconds};
+		std::string text = std::exchange(text_, {});
+		std::vector<MenuItem> items = menu_items_of(text, part.keys);
+		return MenuEvent{tick, std::move(text), part.keys, part.display_seconds, std::move(items)};
 	}
 
 	// Drops the menu being joined.
@@ -165,6 +191,16 @@ const char *to_string(DisconnectCause cause) noexcept {
 	case DisconnectCause::Timeout: return "timeout";
 	case DisconnectCause::Error: return "error";
 	case DisconnectCause::Local: return "local";
+	}
+	return "unknown";
+}
+
+const char *to_string(CvarStatus status) noexcept {
+	switch (status) {
+	case CvarStatus::NotFound: return "not_found";
+	case CvarStatus::NotValid: return "not_valid";
+	case CvarStatus::Protected: return "protected";
+	case CvarStatus::Unanswered: return "unanswered";
 	}
 	return "unknown";
 }
@@ -248,6 +284,8 @@ struct Connection::Impl : tfdemo::DemoHandler {
 	void poll_until(Clock::time_point deadline);
 	void send_command(const std::string &command);
 	void set_controls(const Controls &new_controls);
+	void set_cvar_answer(const std::string &name, CvarAnswer answer);
+	void silence(std::chrono::milliseconds duration);
 	void disconnect(const std::string &reason, DisconnectCause cause);
 
 	// The handshake.
@@ -264,6 +302,7 @@ struct Connection::Impl : tfdemo::DemoHandler {
 	void after_message(const tfdemo::Message &message);
 	void set_signon_state(tfdemo::SignonState state, std::int32_t count);
 	void enter_game();
+	void answer_cvar_query(const tfdemo::GetCvarValueMessage &query, tfdemo::ServerTick tick);
 	void report_entity_frame();
 
 	// Sending.
@@ -279,6 +318,7 @@ struct Connection::Impl : tfdemo::DemoHandler {
 
 	ConnectOptions options;
 	std::map<std::string, std::string> user_info;
+	std::map<std::string, CvarAnswer> cvar_answers;
 	std::chrono::microseconds packet_interval;
 	// Checked before anything goes to the server.
 	std::uint32_t send_table_crc;
@@ -298,11 +338,15 @@ struct Connection::Impl : tfdemo::DemoHandler {
 	tfdemo::ServerTick delta_tick = -1;
 	bool listening = false;
 	bool disconnect_queued = false;
+	// The player's own entity (player slot + 1) from the last server info.
+	std::optional<int> own_entity;
 
 	Clock::time_point opened = Clock::now();
 	Clock::time_point last_received = opened;
 	Clock::time_point next_packet = opened;
 	Clock::time_point next_stats = opened;
+	// Nothing is sent before this (Connection::silence).
+	Clock::time_point silent_until = opened;
 
 	Controls controls;
 	std::vector<tfdemo::UserCommand> sent_commands;
@@ -325,6 +369,22 @@ struct Connection::Impl : tfdemo::DemoHandler {
 	const ClassProps &props_of(const tfdemo::ServerClass &server_class);
 };
 
+// A cvar answer that fits clc_RespondCvarValue.
+void require_cvar_answer(const std::string &name, const CvarAnswer &answer) {
+	require_text(name, "a cvar answer's name");
+	if (const auto *value = std::get_if<std::string>(&answer)) {
+		require_text(*value, "the cvar answer of " + name);
+	}
+}
+
+// The socket to the server. The LAN guard's first half: a player talks only
+// to a private address, chosen among the resolved ones before anything is
+// sent (an Error of kind Rejected when there is none).
+detail::UdpSocket socket_to(const ConnectOptions &options) {
+	return detail::UdpSocket(
+		options.address, options.kind == ConnectionKind::Player ? detail::Peers::PrivateOnly : detail::Peers::Any);
+}
+
 // The checks of the options that need no server; the CRC of their send tables.
 std::uint32_t checked_options_crc(const ConnectOptions &options, const std::map<std::string, std::string> &user_info) {
 	if (!options.send_tables || !options.send_tables->loaded()) {
@@ -340,6 +400,10 @@ std::uint32_t checked_options_crc(const ConnectOptions &options, const std::map<
 		require_text(value, "user info " + name);
 	}
 	require_text(options.name, "the name");
+	require_text(options.password, "the password");
+	for (const auto &[name, answer] : options.cvar_answers) {
+		require_cvar_answer(name, answer);
+	}
 	return tfdemo::send_table_crc(*options.send_tables);
 }
 
@@ -350,9 +414,9 @@ tfdemo::DemoHeader live_header() {
 }
 
 Connection::Impl::Impl(ConnectOptions connect_options)
-	: options(std::move(connect_options)), user_info(user_info_of(options)),
+	: options(std::move(connect_options)), user_info(user_info_of(options)), cvar_answers(options.cvar_answers),
 	  packet_interval(packet_interval_of(user_info)), send_table_crc(checked_options_crc(options, user_info)),
-	  socket(options.address), handshake_deadline(Clock::now() + options.connect_timeout),
+	  socket(socket_to(options)), handshake_deadline(Clock::now() + options.connect_timeout),
 	  version(options.version.has_value() ? *options.version : query_version(handshake_deadline)),
 	  channel(connect(get_challenge(handshake_deadline), handshake_deadline)),
 	  processor(live_header(), options.parse_options, tfdemo::ClassSource::Messages) {
@@ -362,6 +426,7 @@ Connection::Impl::Impl(ConnectOptions connect_options)
 	last_received = opened;
 	next_packet = opened;
 	next_stats = opened;
+	silent_until = opened;
 	set_signon_state(tfdemo::SignonState::Connected, -1);
 }
 
@@ -433,6 +498,21 @@ std::uint32_t Connection::Impl::get_challenge(Clock::time_point deadline) {
 				? socket.peer() + " is a game port, which players connect to; spectators connect to SourceTV's port"
 				: socket.peer() + " is SourceTV's port, which spectators connect to; players connect to the game port");
 	}
+	// The LAN guard's second half: the challenge must say the server is not
+	// secure (not VAC secured). The SteamID and the secure byte come
+	// together, so a challenge without the SteamID does not tell: refused.
+	if (options.kind == ConnectionKind::Player && !challenge.server_steam_id) {
+		fail(ErrorKind::Rejected,
+			socket.peer() +
+				"'s challenge does not tell whether the server is secure (it has no server SteamID): tfnet players "
+				"only join servers on sv_lan 1");
+	}
+	if (options.kind == ConnectionKind::Player && challenge.secure) {
+		fail(ErrorKind::Rejected,
+			socket.peer() +
+				" is a secure server (its challenge says secure, as on sv_lan 0): tfnet players only join servers on "
+				"sv_lan 1");
+	}
 	return challenge.server_challenge;
 }
 
@@ -441,6 +521,7 @@ Channel Connection::Impl::connect(std::uint32_t server_challenge, Clock::time_po
 	request.server_challenge = server_challenge;
 	request.client_challenge = client_challenge;
 	request.name = options.name;
+	request.password = options.password;
 	request.version = version;
 	if (options.kind == ConnectionKind::Spectator) {
 		request.auth = std::string(kCdKeyHash);
@@ -465,6 +546,9 @@ std::vector<Event> Connection::Impl::poll(std::chrono::milliseconds timeout) {
 	}
 	if (subscriptions.stats_interval) {
 		require_duration(*subscriptions.stats_interval, "a statistics interval");
+	}
+	if (options.kind == ConnectionKind::Spectator && subscriptions.entities.count(EntitySelector::self()) > 0) {
+		fail(ErrorKind::State, "a spectator has no entity of its own (EntitySelector::self)");
 	}
 	if (!subscriptions.menus) {
 		menus.clear();  // a menu joined while unsubscribed would be cut
@@ -502,9 +586,10 @@ void Connection::Impl::poll_until(Clock::time_point deadline) {
 			return;
 		}
 		// CL_CheckForTimeout: a signon gets SIGNON_TIME_OUT at least.
+		// The server's silence counts from the end of the client's own.
 		const std::chrono::milliseconds silence_limit =
 			phase == Phase::Signon ? std::max(options.timeout, kSignonTimeout) : options.timeout;
-		if (Clock::now() - last_received > silence_limit) {
+		if (Clock::now() - std::max(last_received, silent_until) > silence_limit) {
 			disconnect("no packet from the server for " + std::to_string(silence_limit.count()) + " ms",
 				DisconnectCause::Timeout);
 			return;
@@ -617,6 +702,7 @@ void Connection::Impl::before_message(const tfdemo::Message &message) {
 				"the server speaks network protocol " + std::to_string(info->protocol) + ", not 24");
 		}
 		server_count = info->server_count;
+		own_entity = info->player_slot + 1;
 		events.emplace_back(ServerInfoEvent{*info});
 	} else if (const auto *entities = std::get_if<tfdemo::PacketEntitiesMessage>(&message)) {
 		// CBaseClientState::ProcessPacketEntities.
@@ -633,14 +719,7 @@ void Connection::Impl::before_message(const tfdemo::Message &message) {
 		phase = Phase::Disconnected;
 		events.emplace_back(DisconnectedEvent{DisconnectCause::Server, disconnect_message->reason});
 	} else if (const auto *query = std::get_if<tfdemo::GetCvarValueMessage>(&message)) {
-		tfdemo::RespondCvarValueMessage answer;
-		answer.cookie = query->cookie;
-		answer.name = query->cvar_name;
-		const auto known = user_info.find(query->cvar_name);
-		answer.status =
-			known == user_info.end() ? tfdemo::CvarQueryStatus::CvarNotFound : tfdemo::CvarQueryStatus::ValueIntact;
-		answer.value = known == user_info.end() ? "" : known->second;
-		queue(answer);
+		answer_cvar_query(*query, tick);
 	} else if (const auto *file = std::get_if<tfdemo::FileMessage>(&message)) {
 		// The server asks for a file (a spray): the client denies it.
 		queue(tfdemo::FileMessage{file->transfer_id, file->file_name, false});
@@ -736,6 +815,49 @@ void Connection::Impl::set_signon_state(tfdemo::SignonState state, std::int32_t 
 
 void Connection::Impl::enter_game() { set_signon_state(tfdemo::SignonState::Full, server_count); }
 
+namespace {
+
+// The status clc_RespondCvarValue sends for an answer; none when unanswered.
+std::optional<tfdemo::CvarQueryStatus> response_status_of(const CvarAnswer &answer) {
+	if (std::holds_alternative<std::string>(answer)) {
+		return tfdemo::CvarQueryStatus::ValueIntact;
+	}
+	switch (std::get<CvarStatus>(answer)) {
+	case CvarStatus::NotFound: return tfdemo::CvarQueryStatus::CvarNotFound;
+	case CvarStatus::NotValid: return tfdemo::CvarQueryStatus::NotACvar;
+	case CvarStatus::Protected: return tfdemo::CvarQueryStatus::CvarProtected;
+	case CvarStatus::Unanswered: return std::nullopt;
+	}
+	return std::nullopt;
+}
+
+}  // namespace
+
+// The answer of cvar_answers, else the user info value, else NotFound.
+void Connection::Impl::answer_cvar_query(const tfdemo::GetCvarValueMessage &query, tfdemo::ServerTick tick) {
+	CvarAnswer answer = CvarStatus::NotFound;
+	if (const auto set = cvar_answers.find(query.cvar_name); set != cvar_answers.end()) {
+		answer = set->second;
+	} else if (const auto info = user_info.find(query.cvar_name); info != user_info.end()) {
+		answer = info->second;
+	}
+	if (subscriptions.cvar_queries) {
+		events.emplace_back(CvarQueryEvent{tick, query.cvar_name, query.cookie, answer});
+	}
+	const std::optional<tfdemo::CvarQueryStatus> status = response_status_of(answer);
+	if (!status) {
+		return;
+	}
+	tfdemo::RespondCvarValueMessage response;
+	response.cookie = query.cookie;
+	response.name = query.cvar_name;
+	response.status = *status;
+	if (const auto *value = std::get_if<std::string>(&answer)) {
+		response.value = *value;
+	}
+	queue(response);
+}
+
 const Connection::Impl::ClassProps &Connection::Impl::props_of(const tfdemo::ServerClass &server_class) {
 	const tfdemo::SendTableRegistry *registry = &processor.state().send_tables();
 	const std::vector<std::string> names = subscriptions.props.empty() ? default_entity_props() : subscriptions.props;
@@ -781,13 +903,22 @@ void Connection::Impl::report_entity_frame() {
 		}
 		reports[entity.index] = std::move(entry);
 	};
+	const auto report_index = [&](int index) {
+		const tfdemo::Entity *entity = state.entity(index);
+		if (entity && entity->in_pvs) {
+			report(*entity);
+		} else {
+			reports.emplace(index, EntityReport{index, false, {}, 0, {}, std::nullopt});
+		}
+	};
 	for (const EntitySelector &selector : subscriptions.entities) {
 		if (const auto *index = std::get_if<int>(&selector.entity)) {
-			const tfdemo::Entity *entity = state.entity(*index);
-			if (entity && entity->in_pvs) {
-				report(*entity);
-			} else {
-				reports.emplace(*index, EntityReport{*index, false, {}, 0, {}, std::nullopt});
+			report_index(*index);
+			continue;
+		}
+		if (std::holds_alternative<OwnEntity>(selector.entity)) {
+			if (own_entity) {
+				report_index(*own_entity);
 			}
 			continue;
 		}
@@ -940,7 +1071,31 @@ void Connection::Impl::set_controls(const Controls &new_controls) {
 		fail(
 			ErrorKind::Argument, "weapon select " + std::to_string(new_controls.weapon_select) + " is no entity index");
 	}
+	// An impulse and a weapon select wait for the user command that carries
+	// them: 0 keeps the pending one, another value replaces it.
+	const std::uint8_t pending_impulse = controls.impulse;
+	const int pending_weapon_select = controls.weapon_select;
 	controls = new_controls;
+	if (controls.impulse == 0) {
+		controls.impulse = pending_impulse;
+	}
+	if (controls.weapon_select == 0) {
+		controls.weapon_select = pending_weapon_select;
+	}
+}
+
+void Connection::Impl::set_cvar_answer(const std::string &name, CvarAnswer answer) {
+	require_cvar_answer(name, answer);
+	cvar_answers[name] = std::move(answer);
+}
+
+void Connection::Impl::silence(std::chrono::milliseconds duration) {
+	if (phase == Phase::Disconnected) {
+		fail(ErrorKind::State, "the connection is closed");
+	}
+	require_duration(duration, "a silence");
+	silent_until = Clock::now() + duration;
+	next_packet = silent_until;
 }
 
 void Connection::Impl::disconnect(const std::string &reason, DisconnectCause cause) {
@@ -949,7 +1104,8 @@ void Connection::Impl::disconnect(const std::string &reason, DisconnectCause cau
 	}
 	phase = Phase::Disconnected;
 	events.emplace_back(DisconnectedEvent{cause, reason});
-	if (cause == DisconnectCause::Timeout) {
+	// A silent client sends not even its disconnect: the server times it out.
+	if (cause == DisconnectCause::Timeout || Clock::now() < silent_until) {
 		return;
 	}
 	// CNetChan::Shutdown: the reason in one last packet.
@@ -980,6 +1136,10 @@ Subscriptions &Connection::subscriptions() noexcept { return impl_->subscription
 const Subscriptions &Connection::subscriptions() const noexcept { return impl_->subscriptions; }
 void Connection::send_command(const std::string &command) { impl_->send_command(command); }
 void Connection::set_controls(const Controls &controls) { impl_->set_controls(controls); }
+void Connection::set_cvar_answer(const std::string &name, CvarAnswer answer) {
+	impl_->set_cvar_answer(name, std::move(answer));
+}
+void Connection::silence(std::chrono::milliseconds duration) { impl_->silence(duration); }
 void Connection::disconnect(const std::string &reason) { impl_->disconnect(reason, DisconnectCause::Local); }
 
 }  // namespace tfnet

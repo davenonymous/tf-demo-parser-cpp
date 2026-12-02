@@ -3,7 +3,7 @@
 #
 # libtfdemo: the C++ library (tfdemo::tfdemo), libtfnet for live
 # connections to servers (tfdemo::tfnet, TFDEMO_BUILD_NET), their C API as a
-# shared library (tfdemo::tfdemo_c), the tfdemo and tfsourcetv command line
+# shared library (tfdemo::tfdemo_c), the tfdemo, tfsourcetv and tfplayer command line
 # tools, the tests and the fuzzers. Consumed with find_package(tfdemo)
 # (COMPONENTS net for tfdemo::tfnet) after an install, with FetchContent or
 # add_subdirectory (tools and tests are then off), or with pkg-config
@@ -34,7 +34,7 @@ else()
 endif()
 
 option(TFDEMO_BUILD_C_API "Build the C API shared library" ON)
-option(TFDEMO_BUILD_NET "Build libtfnet (live connections to servers), its C API and the tfsourcetv tool" ON)
+option(TFDEMO_BUILD_NET "Build libtfnet (live connections to servers), its C API and the tfsourcetv and tfplayer tools" ON)
 option(TFDEMO_BUILD_TOOLS "Build the tfdemo command line tool" ${TFDEMO_IS_TOP_LEVEL})
 option(TFDEMO_BUILD_TESTS "Build the tests" ${TFDEMO_IS_TOP_LEVEL})
 option(TFDEMO_BUILD_FUZZERS "Build the libFuzzer targets (clang only)" OFF)
@@ -166,9 +166,27 @@ if(TFDEMO_BUILD_TOOLS)
   set_target_properties(tfdemo_cli PROPERTIES OUTPUT_NAME tfdemo)
   if(TFDEMO_BUILD_NET)
     find_package(Threads REQUIRED)
+    # The session machinery of the tools that connect to a server.
+    add_library(tfdemo_tool_session STATIC
+      tools/common/session.cpp tools/common/session_commands.cpp tools/common/session_output.cpp)
+    target_link_libraries(tfdemo_tool_session PUBLIC tfdemo_tool_common tfnet Threads::Threads)
+    target_compile_options(tfdemo_tool_session PRIVATE ${TFDEMO_WARNINGS})
+    # Each server tool apart from its main(), for the tests of
+    # server_tools_tests.cpp (included as tfsourcetv/... and tfplayer/...).
+    add_library(tfdemo_tfsourcetv STATIC tools/tfsourcetv/tool.cpp)
+    target_link_libraries(tfdemo_tfsourcetv PUBLIC tfdemo_tool_session)
+    target_include_directories(tfdemo_tfsourcetv PUBLIC ${PROJECT_SOURCE_DIR}/tools)
+    target_compile_options(tfdemo_tfsourcetv PRIVATE ${TFDEMO_WARNINGS})
+    add_library(tfdemo_tfplayer STATIC tools/tfplayer/player.cpp tools/tfplayer/tool.cpp)
+    target_link_libraries(tfdemo_tfplayer PUBLIC tfdemo_tool_session)
+    target_include_directories(tfdemo_tfplayer PUBLIC ${PROJECT_SOURCE_DIR}/tools)
+    target_compile_options(tfdemo_tfplayer PRIVATE ${TFDEMO_WARNINGS})
     add_executable(tfsourcetv tools/tfsourcetv/main.cpp)
-    target_link_libraries(tfsourcetv PRIVATE tfdemo_tool_common tfnet Threads::Threads)
+    target_link_libraries(tfsourcetv PRIVATE tfdemo_tfsourcetv)
     target_compile_options(tfsourcetv PRIVATE ${TFDEMO_WARNINGS})
+    add_executable(tfplayer tools/tfplayer/main.cpp)
+    target_link_libraries(tfplayer PRIVATE tfdemo_tfplayer)
+    target_compile_options(tfplayer PRIVATE ${TFDEMO_WARNINGS})
   endif()
 endif()
 
@@ -205,7 +223,7 @@ if(TFDEMO_INSTALL)
   if(TFDEMO_BUILD_TOOLS)
     install(TARGETS tfdemo_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     if(TFDEMO_BUILD_NET)
-      install(TARGETS tfsourcetv RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+      install(TARGETS tfsourcetv tfplayer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
   endif()
   install(FILES LICENSE.txt licenses/tf-demo-parser.txt DESTINATION ${CMAKE_INSTALL_DOCDIR})

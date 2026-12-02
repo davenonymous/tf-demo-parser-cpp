@@ -332,6 +332,35 @@
             },
             "display_seconds": {
               "type": "integer"
+            },
+            "items": {
+              "type": "array",
+              "description": "the lines of the text that start with a key, in order",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9,
+                    "description": "1 to 9, 0 for the tenth"
+                  },
+                  "text": {
+                    "type": "string",
+                    "description": "after the key's \"N. \""
+                  },
+                  "selectable": {
+                    "type": "boolean",
+                    "description": "its key is in keys"
+                  }
+                },
+                "required": [
+                  "key",
+                  "text",
+                  "selectable"
+                ],
+                "additionalProperties": false
+              }
             }
           },
           "required": [
@@ -339,7 +368,8 @@
             "tick",
             "text",
             "keys",
-            "display_seconds"
+            "display_seconds",
+            "items"
           ],
           "additionalProperties": false
         },

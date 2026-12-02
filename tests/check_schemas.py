@@ -4,14 +4,17 @@
 #
 # Runs every command of the tfdemo tool on one demo and validates its output
 # against its JSON Schema in docs/schema/ (draft 2020-12): each line of the
-# JSON lines commands, the one document of the others. tfsourcetv's schema is
-# checked by the end-to-end test, which has a server. Then checks that the
+# JSON lines commands, the one document of the others. Then checks that the
 # tool refuses poses files it cannot take, naming the field, that splice
 # refuses a pose of no entity and skips it with --skip-unplaceable, and that
 # it exits 1 when its output cannot be written (where /dev/full exists).
+# Given the server tools, checks what they refuse without a server: usage
+# errors (exit 2), a demo that cannot be read and, for tfplayer, a server on
+# a public address (exit 1, an end line in the tool's schema). Their sessions
+# are checked by the end-to-end test, which has a server.
 # Exits 1 on the first check that fails, naming it.
 #
-# usage: check_schemas.py <tfdemo> <schema dir> <demo.dem> <scratch dir>
+# usage: check_schemas.py <tfdemo> <schema dir> <demo.dem> <scratch dir> [<tfsourcetv> <tfplayer>]
 import json
 import pathlib
 import subprocess
@@ -20,7 +23,43 @@ import sys
 from jsonschema import Draft202012Validator
 
 JSON_LINES = {"events", "usermessages", "sounds"}
-OTHER_TOOLS = {"tfsourcetv"}
+OTHER_TOOLS = {"tfsourcetv", "tfplayer"}
+
+# Command lines each server tool refuses as a usage error (exit 2), with what
+# its message must say; DEMO stands for the demo.
+USAGE_ERRORS = {
+	"tfsourcetv": [
+		(["--tables", "DEMO"], "a server address is needed"),
+		(["10.0.0.1:27020"], "--tables is needed"),
+		(["10.0.0.1:27020", "--tables", "DEMO", "--seconds", "0"], "--seconds needs seconds"),
+		(["10.0.0.1:27020", "--tables", "DEMO", "--entity", "self"], "a spectator has none"),
+		(["10.0.0.1:27020", "--tables", "DEMO", "subscribe:entity self"], "a spectator has none"),
+		(["10.0.0.1:27020", "--tables", "DEMO", "--cvar-queries"], "unknown option --cvar-queries"),
+		(["10.0.0.1:27020", "--tables", "DEMO", "subscribe:cvar-queries"], 'unknown source "cvar-queries"'),
+		(["10.0.0.1:27020", "--tables", "DEMO", "--password", "x"], "unknown option --password"),
+		(["10.0.0.1:27020", "--tables", "DEMO", "buttons:forward"], 'unknown command "buttons:"'),
+		(["10.0.0.1:27020", "--tables", "DEMO", "wait:86400001"], "wait: needs milliseconds from 0 to 86400000"),
+	],
+	"tfplayer": [
+		(["--tables", "DEMO"], "a server address is needed"),
+		(["10.0.0.1:27015"], "--tables is needed"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "--team", "green"], "--team needs red, blue, spectator or auto"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "--class", "heavyweapons"], "--class needs scout"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "--team", "spectator", "--class", "spy"], "a spectator has no class"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "--steam-id", "90071992547409921"], "--steam-id needs an individual"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "--cvar", "cl_language"], "--cvar needs NAME=VALUE or NAME:STATUS"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "--cvar", "cl_language:missing"], 'unknown status "missing"'),
+		(["10.0.0.1:27015", "--tables", "DEMO", "buttons:forward+fly"], 'unknown button "fly"'),
+		(["10.0.0.1:27015", "--tables", "DEMO", "hold:jump"], "hold: needs BUTTONS:MS"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "look:91:0"], "look: the pitch must be a number from -90 to 90"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "look:0:inf"], "look: the yaw must be a number"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "move:1:2"], "move: needs FORWARD:SIDE:UP"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "weapon:2048"], "weapon: needs a weapon's entity index"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "menu:"], "menu: needs the text of an item"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "silence:0"], "silence: needs milliseconds"),
+		(["10.0.0.1:27015", "--tables", "DEMO", "fly"], 'not a command: "fly"'),
+	],
+}
 
 # Poses files splice must refuse, with what its message must name.
 REFUSED_POSES = [
@@ -116,9 +155,41 @@ def check_refusals(tool, demo, scratch):
 	print("check_schemas: info: output that cannot be written exits 1")
 
 
+def end_of(tool, validator, arguments, expected):
+	"""The run of a server tool that must fail without a server: exit 1, an
+	end line of reason error whose message says `expected`."""
+	result = subprocess.run([tool, *arguments], capture_output=True, text=True, timeout=60)
+	lines = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+	end = lines[-1] if lines else {}
+	if result.returncode != 1 or end.get("reason") != "error" or expected not in end.get("message", ""):
+		fail(f"{pathlib.Path(tool).name} {' '.join(arguments)} exited {result.returncode} with {end}, "
+			f"not 1 with an error end saying {expected!r}")
+	check(f"{pathlib.Path(tool).name}, refused ({expected})", validator, lines)
+
+
+def check_server_tools(tools, schema_dir, demo, scratch):
+	for name, tool in tools.items():
+		for arguments, expected in USAGE_ERRORS[name]:
+			arguments = [demo if argument == "DEMO" else argument for argument in arguments]
+			result = subprocess.run([tool, *arguments], capture_output=True, text=True, timeout=60)
+			if result.returncode != 2 or expected not in result.stderr or result.stdout:
+				fail(f"{name} {' '.join(arguments)} exited {result.returncode} with {result.stderr.splitlines()[:1]}, "
+					f"not 2 with {expected!r}")
+		print(f"check_schemas: {name}: {len(USAGE_ERRORS[name])} usage errors exit 2")
+		helped = subprocess.run([tool, "--help"], capture_output=True, text=True, timeout=60)
+		if helped.returncode != 0 or not helped.stdout.startswith(f"usage: {name} "):
+			fail(f"{name} --help exited {helped.returncode}")
+		validator = validator_of(schema_dir, name)
+		missing = str(scratch / "missing.dem")
+		end_of(tool, validator, ["10.0.0.1:27015", "--tables", missing, "--seconds", "1"], "missing.dem")
+	# A documentation address (TEST-NET-1) is public: refused before anything is sent.
+	end_of(tools["tfplayer"], validator_of(schema_dir, "tfplayer"),
+		["192.0.2.1:27015", "--tables", demo, "--seconds", "1"], "is no private address")
+
+
 def main():
-	if len(sys.argv) != 5:
-		fail("usage: check_schemas.py <tfdemo> <schema dir> <demo.dem> <scratch dir>")
+	if len(sys.argv) not in (5, 7):
+		fail("usage: check_schemas.py <tfdemo> <schema dir> <demo.dem> <scratch dir> [<tfsourcetv> <tfplayer>]")
 	tool, schema_dir, demo, scratch = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3], pathlib.Path(sys.argv[4])
 	scratch.mkdir(parents=True, exist_ok=True)
 	poses = scratch / "poses.json"
@@ -141,7 +212,7 @@ def main():
 		"anonymize": ["anonymize", demo, str(scratch / "anonymized.dem")],
 	}
 	schemas = {path.name.removesuffix(".schema.json") for path in schema_dir.glob("*.schema.json")}
-	# The schemas of the other tools, checked where those run (tfsourcetv: tests/e2e/e2e.py).
+	# The schemas of the server tools: their sessions are checked by tests/e2e/e2e.py.
 	schemas -= OTHER_TOOLS
 	if schemas != set(runs):
 		fail(f"the schemas {sorted(schemas)} are not the commands checked {sorted(runs)}")
@@ -149,6 +220,8 @@ def main():
 		check(command, validator_of(schema_dir, command), documents_of(command, run_tool(tool, arguments)))
 	check_unplaceable(tool, validator_of(schema_dir, "splice"), demo, scratch)
 	check_refusals(tool, demo, scratch)
+	if len(sys.argv) == 7:
+		check_server_tools({"tfsourcetv": sys.argv[5], "tfplayer": sys.argv[6]}, schema_dir, demo, scratch)
 
 
 if __name__ == "__main__":

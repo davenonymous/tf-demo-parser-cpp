@@ -16,8 +16,10 @@
 #include "tfnet.h"
 
 /* The made-up server of c_api_fake_server.cpp, which accepts one connection. */
-void *fake_server_start(char *address, size_t size);
+void *fake_server_start(char *address, size_t size, int player, int secure);
 int fake_server_join(void *server);
+const char *fake_server_password(void *server);
+void fake_server_stop(void *server);
 void fake_server_free(void *server);
 #endif
 
@@ -726,7 +728,7 @@ static void test_net_subscriptions(const char *demo) {
 	char address[64];
 	tfnet_connection *connection = NULL;
 	tfnet_options *options = NULL;
-	void *server = fake_server_start(address, sizeof(address));
+	void *server = fake_server_start(address, sizeof(address), 0, 0);
 	EXPECT(server != NULL);
 	if (!server) {
 		return;
@@ -749,9 +751,74 @@ static void test_net_subscriptions(const char *demo) {
 		EXPECT(tfnet_subscribe_stats(connection, 86400001) == TFDEMO_ERROR_ARGUMENT);
 		EXPECT(tfnet_subscribe_stats(connection, 1000) == TFDEMO_OK);
 		EXPECT(tfnet_subscribe_stats(connection, 0) == TFDEMO_OK);
+		EXPECT(tfnet_subscribe(connection, TFNET_SOURCE_CVAR_QUERIES, 1) == TFDEMO_OK);
+		/* A spectator has no entity of its own. */
+		EXPECT(tfnet_subscribe_entity_self(connection, 1) == TFDEMO_ERROR_STATE);
+		EXPECT(tfnet_set_cvar_answer(connection, "sv_cheats", TFNET_CVAR_VALUE, "0") == TFDEMO_OK);
+		EXPECT(tfnet_set_cvar_answer(connection, "sv_cheats", TFNET_CVAR_UNANSWERED, NULL) == TFDEMO_OK);
+		EXPECT(tfnet_set_cvar_answer(connection, "sv_cheats", TFNET_CVAR_VALUE, NULL) == TFDEMO_ERROR_ARGUMENT);
+		EXPECT(tfnet_set_cvar_answer(connection, "sv_cheats", (tfnet_cvar_status)9, NULL) == TFDEMO_ERROR_ARGUMENT);
+		EXPECT(tfnet_silence(connection, 0) == TFDEMO_ERROR_ARGUMENT);
+		EXPECT(tfnet_silence(connection, 86400001) == TFDEMO_ERROR_ARGUMENT);
+		EXPECT(tfnet_silence(connection, 1000) == TFDEMO_OK);
+		/* No events yet: the readers of menu items and cvar queries refuse. */
+		EXPECT(tfnet_menu_item_count(connection, 0) == 0);
+		EXPECT(tfnet_menu_item_at(connection, 0, 0, NULL) == TFDEMO_ERROR_ARGUMENT);
+		EXPECT(tfnet_cvar_query_of(connection, 0, NULL) == TFDEMO_ERROR_ARGUMENT);
 		tfnet_free(connection);
 	}
 	fake_server_free(server);
+}
+
+/* A player: the LAN guard refuses an address that is not private and a
+ * server whose challenge says secure; one on sv_lan 1 gets the password and
+ * the player's own entity. */
+static void test_net_player(const char *demo) {
+	char address[64];
+	tfnet_connection *connection = NULL;
+	tfnet_options *options = tfnet_options_new(TFNET_PLAYER, "192.0.2.1:27015");
+	void *server = NULL;
+	EXPECT(tfnet_options_set_tables(options, demo) == TFDEMO_OK);
+	EXPECT(tfnet_connect(options, &connection) == TFDEMO_ERROR_REJECTED);
+	EXPECT(strstr(tfdemo_last_error(), "no private address") != NULL);
+	EXPECT(connection == NULL);
+	tfnet_options_free(options);
+
+	server = fake_server_start(address, sizeof(address), 1, 1);
+	EXPECT(server != NULL);
+	if (!server) {
+		return;
+	}
+	options = tfnet_options_new(TFNET_PLAYER, address);
+	EXPECT(tfnet_options_set_tables(options, demo) == TFDEMO_OK);
+	EXPECT(tfnet_options_set_version(options, "1") == TFDEMO_OK);
+	EXPECT(tfnet_options_set_password(options, "secret") == TFDEMO_OK);
+	EXPECT(tfnet_options_set_cvar_answer(options, "sv_cheats", TFNET_CVAR_PROTECTED, NULL) == TFDEMO_OK);
+	EXPECT(tfnet_connect(options, &connection) == TFDEMO_ERROR_REJECTED);
+	EXPECT(strstr(tfdemo_last_error(), "sv_lan 1") != NULL);
+	EXPECT(connection == NULL);
+	fake_server_stop(server);
+	fake_server_free(server);
+
+	server = fake_server_start(address, sizeof(address), 1, 0);
+	EXPECT(server != NULL);
+	if (server) {
+		tfnet_options_free(options);
+		options = tfnet_options_new(TFNET_PLAYER, address);
+		EXPECT(tfnet_options_set_tables(options, demo) == TFDEMO_OK);
+		EXPECT(tfnet_options_set_version(options, "1") == TFDEMO_OK);
+		EXPECT(tfnet_options_set_password(options, "secret") == TFDEMO_OK);
+		EXPECT(tfnet_connect(options, &connection) == TFDEMO_OK);
+		EXPECT(fake_server_join(server) == 1);
+		EXPECT(strcmp(fake_server_password(server), "secret") == 0);
+		if (connection) {
+			EXPECT(tfnet_subscribe_entity_self(connection, 1) == TFDEMO_OK);
+			EXPECT(tfnet_subscribe_entity_self(connection, 0) == TFDEMO_OK);
+			tfnet_free(connection);
+		}
+		fake_server_free(server);
+	}
+	tfnet_options_free(options);
 }
 
 /* The parts of tfnet.h that need no server: options, arguments, and a
@@ -770,6 +837,11 @@ static void test_net(const char *demo) {
 	EXPECT(tfnet_options_set_timeouts(options, 1000, 86400001) == TFDEMO_ERROR_ARGUMENT);
 	EXPECT(tfnet_options_set_timeouts(options, 86400000, 86400000) == TFDEMO_OK);
 	EXPECT(tfnet_options_set_timeouts(options, 300, 1000) == TFDEMO_OK);
+	EXPECT(tfnet_options_set_password(options, NULL) == TFDEMO_ERROR_ARGUMENT);
+	EXPECT(tfnet_options_set_password(options, "") == TFDEMO_OK);
+	EXPECT(tfnet_options_set_cvar_answer(options, "", TFNET_CVAR_NOT_FOUND, NULL) == TFDEMO_ERROR_ARGUMENT);
+	EXPECT(tfnet_options_set_cvar_answer(options, "sv_cheats", TFNET_CVAR_VALUE, NULL) == TFDEMO_ERROR_ARGUMENT);
+	EXPECT(tfnet_options_set_cvar_answer(options, "sv_cheats", TFNET_CVAR_VALUE, "0") == TFDEMO_OK);
 	/* Without send tables a connection cannot work. */
 	EXPECT(tfnet_connect(options, &connection) == TFDEMO_ERROR_ARGUMENT);
 	EXPECT(connection == NULL);
@@ -782,7 +854,9 @@ static void test_net(const char *demo) {
 		EXPECT(connection == NULL);
 		EXPECT(tfdemo_last_error()[0] != '\0');
 		test_net_subscriptions(demo);
+		test_net_player(demo);
 	}
+
 	tfnet_options_free(options);
 	EXPECT(tfnet_simulation_tick(100, 1000, 1) == 1000); /* the base of tick 1000 for entity 1 is 900 */
 }

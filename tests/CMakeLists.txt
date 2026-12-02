@@ -78,10 +78,12 @@ if(TFDEMO_BUILD_NET)
   if(WIN32)
     target_link_libraries(tfdemo_tests PRIVATE ws2_32)
   endif()
-  # The player of the end-to-end test (e2e/run.sh), which needs a server.
-  add_executable(tfnet_player_check e2e/player_check.cpp)
-  target_link_libraries(tfnet_player_check PRIVATE tfnet)
-  target_compile_options(tfnet_player_check PRIVATE ${TFDEMO_WARNINGS})
+  if(TFDEMO_BUILD_TOOLS)
+    # The server tools' sessions and tfplayer's commands against the same
+    # made-up server (fake_connection.hpp).
+    target_sources(tfdemo_tests PRIVATE server_tools_tests.cpp)
+    target_link_libraries(tfdemo_tests PRIVATE tfdemo_tfsourcetv tfdemo_tfplayer)
+  endif()
 endif()
 # The tests reach internal headers such as compression.hpp.
 target_include_directories(tfdemo_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
@@ -144,9 +146,14 @@ if(TFDEMO_BUILD_TOOLS AND NOT first_demo STREQUAL "")
     execute_process(COMMAND ${Python3_EXECUTABLE} -c "import jsonschema" RESULT_VARIABLE no_jsonschema
       OUTPUT_QUIET ERROR_QUIET)
     if(no_jsonschema EQUAL 0)
+      set(server_tools "")
+      if(TFDEMO_BUILD_NET)
+        # The server tools' refusals, which need no server.
+        set(server_tools $<TARGET_FILE:tfsourcetv> $<TARGET_FILE:tfplayer>)
+      endif()
       add_test(NAME schemas COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/check_schemas.py
         $<TARGET_FILE:tfdemo_cli> ${PROJECT_SOURCE_DIR}/docs/schema ${first_demo}
-        ${CMAKE_CURRENT_BINARY_DIR}/schema-check)
+        ${CMAKE_CURRENT_BINARY_DIR}/schema-check ${server_tools})
     else()
       message(STATUS "No jsonschema for Python 3: the schema check is left out")
     endif()

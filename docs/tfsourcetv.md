@@ -58,7 +58,7 @@ gives it when the server does not answer queries.
 |---|---|
 | `--tables DEMO` | The send tables of the server's build, from a demo it recorded. Required. |
 | `--seconds N` | End after N seconds (fractions allowed). Without it, the session runs until `quit`, the end of stdin, the server or a signal ends it. |
-| `--stdin` | Also read commands from stdin, one per line. The end of stdin ends the session. |
+| `--stdin` | Also read commands from stdin, one per line. The end of stdin ends the session once every command read ran and the delay of the last one ran out, so a trailing `wait:` runs to its end. |
 | `--document` | Print one JSON document when the session ends instead of JSON lines (see [Output](#output)). |
 | `--name NAME` | The spectator's name, `tfsourcetv` by default. |
 | `--version VERSION` | The game version to connect with; asked of the server by default. |
@@ -73,7 +73,7 @@ during the session with `subscribe:` and `unsubscribe:` (see [Commands](#command
 
 | Option | Reports |
 |---|---|
-| `--entity E` | Entity E in every frame (`frame`): an entity index, or a class name for every entity of that class (repeatable). |
+| `--entity E` | Entity E in every frame (`frame`): an entity index, or a class name for every entity of that class (repeatable). `self` is refused: a spectator has no entity of its own. |
 | `--prop P` | The properties reported of each entity, by name (`m_vecOrigin`) or table and name (`DT_BaseEntity.m_vecOrigin`), repeatable. `m_vecOrigin`, `m_angRotation` and `m_flSimulationTime` when none is given. |
 | `--events` | Every game event (`event`). |
 | `--event NAME` | The game events of this name (repeatable). |
@@ -97,7 +97,7 @@ The session goes on either way.
 |---|---|
 | `say:TEXT` | Says TEXT in SourceTV's chat. |
 | `raw:COMMAND` | Runs a console command on the server as this client, such as `raw:status`. |
-| `wait:MS` | Runs the next command MS milliseconds later. |
+| `wait:MS` | Runs the next command MS milliseconds later, MS a whole number from 0 to 86400000 (24 hours). |
 | `dump:FILE` | Writes every entity to FILE as [`tfdemo entities`](cli.md#tfdemo-entities) prints them; `tick` and `server_tick` are both the server tick. The `command` line tells how many entities were written, -1 when the file could not be written. |
 | `subscribe:SOURCE` | Subscribes to a source: `entity E`, `prop P`, `events`, `event NAME`, `user-messages`, `chat`, `menus`, `convars`, `prints`, `stats N`. |
 | `unsubscribe:SOURCE` | Ends a subscription, named as for `subscribe:` (`stats` without its number). |
@@ -120,13 +120,17 @@ line, and the document of `--document`.
 | `event` | A game event. | `tick`, `name`, `values` by key |
 | `user_message` | A user message. | `tick`, then the members of [`tfdemo usermessages`](cli.md#tfdemo-usermessages) |
 | `chat` | A chat line. | `tick`, `kind` (`chat`, `plain`, `notice`), `token` (the `TF_Chat_*` token of a `chat` line, such as `TF_Chat_All`, else empty), `client`, `sender`, `text` |
-| `menu` | A menu. | `tick`, `text`, `keys` (the number keys that choose an item), `display_seconds` (-1: until chosen) |
+| `menu` | A menu. | `tick`, `text`, `keys` (the number keys that choose an item), `display_seconds` (-1: until chosen), `items` |
 | `convars` | The server set cvars. | `tick`, `convars` by name |
 | `print` | Console text. | `tick`, `text` |
 | `stats` | The statistics. | `stats` |
 | `command` | A command ran. | `command`; `entities` for `dump:` |
 | `error` | A line of stdin is no command, or the connection refused a command. | `message` |
 | `end` | The session ended. | `reason` (see [Exit codes](#exit-codes)), `message` when it failed, `stats` once connected |
+
+A menu's `items` are the lines of its text that start with a key, as SourceMod's menus write them, in order:
+each with its `key` (1 to 9, 0 for the tenth), its `text` after the key and whether it is `selectable` (its
+key is one of `keys`).
 
 `simulation_tick` is the server tick of the entity's `m_flSimulationTime`, decoded as the game's client does.
 The raw property counts only the last 256 ticks. Property values are written as `tfdemo` writes them: numbers,
@@ -148,7 +152,7 @@ but the last, and `end`, the last line.
 | 1 | `error` | The connection failed or broke: no answer, refused, a wrong demo, data that cannot be read. `message` says why; stderr too. |
 | 2 | | A usage error: an unknown option, a command that is none, no `--tables`, seconds out of range. |
 | 3 | `quit` | The `quit` command. |
-| 4 | `stdin` | stdin ended (`--stdin`). |
+| 4 | `stdin` | stdin ended (`--stdin`) and its commands ran. |
 | 5 | `disconnected` | The server disconnected the spectator. |
 | 6 | `timeout` | The server went silent for `--timeout` seconds (300 at least during a signon). |
 | 130 | `signal` | SIGINT or SIGTERM. |
@@ -162,6 +166,20 @@ Follow an entity's position, for example one a plugin moves, and check it with j
 ```sh
 tfsourcetv 192.168.1.10:27020 --tables server.dem --seconds 10 --entity 123 --prop m_vecOrigin \
   | jq -c 'select(.type == "frame") | [.tick, .entities["123"].props.m_vecOrigin]'
+```
+
+A player's position is not in `DT_BaseEntity.m_vecOrigin`, which players do not send: x and y are in
+`DT_TFNonLocalPlayerExclusive.m_vecOrigin` (a spectator sees every player as another player; a player's own
+entity has them in `DT_TFLocalPlayerExclusive.m_vecOrigin`, see [tfplayer.md](tfplayer.md)), and z is apart,
+in `m_vecOrigin[2]` of the same table. Ask for them by their table, since the bare names are in both:
+
+```sh
+$ tfsourcetv 172.24.140.73:27320 --tables badlands.dem --seconds 3 --entity 2 \
+    --prop DT_TFNonLocalPlayerExclusive.m_vecOrigin --prop 'DT_TFNonLocalPlayerExclusive.m_vecOrigin[2]' \
+  | jq -c 'select(.type == "frame") | [.tick, .entities["2"].props]' | head -3
+[5236,{"DT_TFNonLocalPlayerExclusive.m_vecOrigin":[-666.75,-1713],"DT_TFNonLocalPlayerExclusive.m_vecOrigin[2]":-28.75}]
+[5248,{"DT_TFNonLocalPlayerExclusive.m_vecOrigin":[-643.875,-1661.25],"DT_TFNonLocalPlayerExclusive.m_vecOrigin[2]":-28.5}]
+[5252,{"DT_TFNonLocalPlayerExclusive.m_vecOrigin":[-641.75,-1642.25],"DT_TFNonLocalPlayerExclusive.m_vecOrigin[2]":-28.625}]
 ```
 
 Drive a session from a test: start it with `--stdin`, wait for the `in_game` line, then write commands as the

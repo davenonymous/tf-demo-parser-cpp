@@ -2,9 +2,10 @@
 # Copyright 2026 davenonymous
 # SPDX-License-Identifier: MIT
 #
-# The end-to-end test of libtfnet and tfsourcetv against a running TF2
-# server with SourceTV (tests/e2e/run.sh starts one in Docker). It drives the
-# server over RCON and checks, each printed as PASS or FAIL:
+# The end-to-end test of libtfnet, tfsourcetv and tfplayer against a running
+# TF2 server with SourceTV on sv_lan 1, and one on sv_lan 0 (tests/e2e/run.sh
+# starts both in Docker). It drives the server over RCON and checks, each
+# printed as PASS or FAIL:
 #
 #   - a demo recorded on the server gives the send tables;
 #   - a spectator session: the signon, frames with the selected entities,
@@ -18,11 +19,22 @@
 #   - a long session that keeps receiving;
 #   - one JSON document with --document;
 #   - a connection to a port nothing answers on;
-#   - a player (tfnet_player_check) that joins, picks a class and walks.
+#   - a player (tfplayer) that joins red as a soldier, walks while it holds
+#     forward (its own entity, in frames) and jumps;
+#   - SourceMod's admin menu, chosen from with menu:, for an admin by name
+#     and password (admins_simple.ini), also without --menus (menu lines
+#     only while subscribed), and none for another player;
+#   - cvar answers given as options and commands (the server has nothing
+#     that queries a cvar: SourceMod and TF2 only do so for plugins);
+#   - a silence longer than the server's sv_timeout, which drops the player;
+#   - a level change, after which the player joins its team and class again;
+#   - a server on sv_lan 0, which the player refuses to join;
+#   - every line of tfplayer in its schema.
 #
-# usage: e2e.py --tfsourcetv BIN --player-check BIN --address IP --demos DIR
-#               [--game-port 27015] [--tv-port 27020] [--rcon-password PW]
-#               [--schema DIR] [--long-seconds 90]
+# usage: e2e.py --tfsourcetv BIN --tfplayer BIN --address IP --demos DIR
+#               [--game-port 27015] [--tv-port 27020] [--lan0-port 27115]
+#               [--rcon-password PW] [--admin-password PW] [--schema DIR]
+#               [--long-seconds 90]
 # The address is the machine's own (a server ignores 127.0.0.1); the demos
 # directory is the server's tf/demos. Exits 1 when a check failed.
 import argparse
@@ -37,6 +49,8 @@ import threading
 import time
 
 RESULTS = []
+# The client cvar that carries a SourceMod admin's password (its PassInfoVar).
+PASS_INFO_VAR = "_e2e_password"
 
 
 def check(name, passed, detail=""):
@@ -94,10 +108,12 @@ class Rcon:
 
 
 class Session:
-	"""A tfsourcetv run; its JSON lines once it ended."""
+	"""A tfsourcetv run (a tfplayer run with player=True); its JSON lines once
+	it ended."""
 
-	def __init__(self, options, arguments, commands=(), stdin=False):
-		self.command = [options.tfsourcetv, f"{options.address}:{options.tv_port}", "--tables", options.tables,
+	def __init__(self, options, arguments, commands=(), stdin=False, player=False, port=None):
+		tool, default_port = (options.tfplayer, options.game_port) if player else (options.tfsourcetv, options.tv_port)
+		self.command = [tool, f"{options.address}:{port or default_port}", "--tables", options.tables,
 			*arguments, *commands]
 		self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
 			stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -302,22 +318,220 @@ def check_refused(options):
 		f"exit {result.returncode}: {result.stderr.strip()}")
 
 
-def check_player(options):
-	result = subprocess.run([options.player_check, f"{options.address}:{options.game_port}", options.tables, "25"],
-		capture_output=True, text=True, timeout=120)
-	check("a player joins, picks a class and walks", result.returncode == 0,
-		(result.stdout.strip() or result.stderr.strip())[:200])
+# The position of the player's own entity: x and y in the local exclusive
+# table, z apart.
+LOCAL_ORIGIN = "DT_TFLocalPlayerExclusive.m_vecOrigin"
+
+
+def own_entities(session):
+	"""(tick, the player's own entity) of each frame of a session with
+	--entity self as the only entity."""
+	return [(frame["tick"], entity) for frame in session.reports("frame")
+		for entity in frame["entities"].values() if entity]
+
+
+def reports_tick(session, kind):
+	"""The tick of the first report of this kind, None without one."""
+	reports = session.reports(kind)
+	return reports[0]["tick"] if reports else None
+
+
+def commands_after_in_game(session, number):
+	"""The commands reported after the number-th in_game (from 1), up to the
+	next level change."""
+	commands, in_game = [], 0
+	for report in session.reports():
+		if report["type"] == "in_game":
+			in_game += 1
+		elif report["type"] == "level_change" and in_game == number:
+			break
+		elif report["type"] == "command" and in_game == number:
+			commands.append(report["command"])
+	return commands
+
+
+def check_player_walks(options, validator):
+	session = Session(options,
+		["--seconds", "30", "--team", "red", "--class", "soldier", "--entity", "self", "--prop", LOCAL_ORIGIN,
+			"--prop", "m_iTeamNum"],
+		["wait:6000", "buttons:forward", "look:0:0", "wait:2000", "look:0:90", "wait:2000", "look:0:180", "wait:2000",
+			"look:0:270", "wait:2000", "hold:jump:500", "release", "wait:1000", "quit"], player=True)
+	code = session.finish()
+	reports = session.reports()
+	commands = commands_after_in_game(session, 1)
+	check("tfplayer joins red as a soldier once in game",
+		commands[:2] == ["raw:jointeam red", "raw:joinclass soldier"], commands[:3])
+	controls = session.reports("controls")
+	check("held buttons are reported as controls lines",
+		controls and controls[0]["buttons"] == ["forward"] and controls[0]["button_bits"] == 8 and
+		any(control["buttons"] == ["jump", "forward"] for control in controls) and controls[-1]["buttons"] == [],
+		[control["buttons"] for control in controls])
+	entities = own_entities(session)
+	on_red = [entity for _, entity in entities if entity["props"].get("m_iTeamNum") == 2]
+	check("its own entity (--entity self) is on red", on_red, f"{len(entities)} frames, {len(on_red)} on red")
+	# Its spawn: where it stands on red before it walks (wait:6000 after in_game).
+	in_game_tick = reports_tick(session, "in_game")
+	standing = [entity["props"].get(LOCAL_ORIGIN) for tick, entity in entities
+		if entity["props"].get("m_iTeamNum") == 2 and in_game_tick is not None and tick < in_game_tick + 5 * 66]
+	spawn = standing[-1] if standing and isinstance(standing[-1], list) else None
+	origins = [entity["props"].get(LOCAL_ORIGIN) for tick, entity in entities
+		if entity["props"].get("m_iTeamNum") == 2 and in_game_tick is not None and tick >= in_game_tick + 5 * 66]
+	origins = [origin for origin in origins if isinstance(origin, list)]
+	moved = max((((x - spawn[0]) ** 2 + (y - spawn[1]) ** 2) ** 0.5 for x, y in origins), default=0) if spawn else 0
+	check("it walks while it holds forward", moved > 100, f"{moved:.0f} units from its spawn")
+	end = reports[-1] if reports else {}
+	check("quit ends the player's session with exit code 3", code == 3 and end.get("reason") == "quit",
+		f"exit {code}: {session.stderr.strip()}")
+	invalid = invalid_lines(validator, reports)
+	check("every line follows the tfplayer schema", not invalid, invalid[:3])
+
+
+def check_admin_menu(options, validator):
+	admin = Session(options,
+		["--seconds", "25", "--name", "tfplayer-admin", "--user-info", f"{PASS_INFO_VAR}={options.admin_password}",
+			"--menus", "--cvar-queries", "--cvar", "cl_language=german", "--cvar", "sv_cheats:protected"],
+		["menu:Server Commands", "raw:sm_admin", "wait:3000", "menu:No such item", "menu:Server Commands",
+			"wait:3000", "cvar:cl_language:unanswered", "quit"], player=True)
+	code = admin.finish()
+	menus = admin.reports("menu")
+	errors = [report["message"] for report in admin.reports("error")]
+	first = menus[0] if menus else {}
+	check("an admin by name and password gets SourceMod's admin menu, with its items",
+		first.get("text", "").startswith("Admin Menu") and
+		{"key": 2, "text": "Server Commands", "selectable": True} in first.get("items", []),
+		[item["text"] for item in first.get("items", [])])
+	check("menu: chooses an item of the last menu",
+		"menu:Server Commands" in commands_after_in_game(admin, 1) and
+		any(menu["text"].startswith("Server Commands") for menu in menus),
+		sorted({menu["text"].splitlines()[0] for menu in menus}))
+	check("menu: without a menu, or without a matching item, is an error line",
+		len(errors) == 2 and "no menu" in errors[0] and "No such item" in errors[1], errors)
+	check("cvar answers are taken as options and commands",
+		code == 3 and "cvar:cl_language:unanswered" in commands_after_in_game(admin, 1),
+		f"exit {code}, {len(admin.reports('cvar_query'))} queries")
+
+	unseen = Session(options,
+		["--seconds", "40", "--name", "tfplayer-admin", "--user-info", f"{PASS_INFO_VAR}={options.admin_password}"],
+		["raw:sm_admin", "wait:3000", "menu:Server Commands", "wait:1000", "subscribe:menus", "wait:6000",
+			"unsubscribe:menus", "wait:6000", "quit"], player=True)
+	unseen.finish()
+	kinds = [(report["type"], report.get("command")) for report in unseen.reports()]
+	subscribed = kinds.index(("command", "subscribe:menus")) if ("command", "subscribe:menus") in kinds else 0
+	unsubscribed = kinds.index(("command", "unsubscribe:menus")) if ("command", "unsubscribe:menus") in kinds else 0
+	menus = [index for index, (kind, _) in enumerate(kinds) if kind == "menu"]
+	resent = [unseen.reports()[index]["text"].splitlines()[0] for index in menus]
+	check("menu: chooses without --menus, and menus are printed only while subscribed",
+		subscribed and unsubscribed and ("command", "menu:Server Commands") in kinds[:subscribed] and
+		not unseen.reports("error") and menus and all(subscribed < index < unsubscribed for index in menus) and
+		all(text.startswith("Server Commands") for text in resent), resent)
+
+	user = Session(options, ["--seconds", "10", "--name", "tfplayer-user", "--menus", "--prints"],
+		["raw:sm_admin", "wait:3000", "quit"], player=True)
+	user.finish()
+	prints = "".join(report["text"] for report in user.reports("print"))
+	check("a player without the password gets no admin menu",
+		user.reports("in_game") and not user.reports("menu") and "access" in prints, prints.strip().splitlines()[-1:])
+	invalid = invalid_lines(validator, admin.reports() + unseen.reports() + user.reports())
+	check("the menu sessions follow the tfplayer schema", not invalid, invalid[:3])
+
+
+def check_silence(options, rcon):
+	timeout = rcon.run("sv_timeout").split('"')
+	previous = timeout[3] if len(timeout) > 3 else "65"
+	rcon.run("sv_timeout 5")
+	try:
+		session = Session(options, ["--seconds", "60"], ["wait:2000", "silence:20000"], player=True)
+		code = session.finish()
+	finally:
+		rcon.run(f"sv_timeout {previous}")
+	disconnected = session.reports("disconnected")
+	check("a silence longer than sv_timeout makes the server drop the player",
+		code == 5 and disconnected and disconnected[0]["cause"] == "server",
+		f"exit {code}, {disconnected[0]['reason'] if disconnected else 'not disconnected'}")
+
+
+def check_player_level_change(options, rcon, validator):
+	session = Session(options, ["--stdin", "--seconds", "150", "--team", "red", "--class", "heavy", "--entity", "self",
+		"--prop", "m_iTeamNum"], stdin=True, player=True)
+	in_game = session.wait_for("in_game", 60)
+	time.sleep(3)
+	rcon.run("changelevel cp_badlands")
+	back = False
+	deadline = time.time() + 100
+	while time.time() < deadline and session.process.poll() is None:
+		if len(session.reports("in_game")) >= 2 and own_entities(session) and \
+				own_entities(session)[-1][0] > session.reports("in_game")[1]["tick"] + 300:
+			back = True
+			break
+		time.sleep(0.5)
+	session.write("quit")
+	code = session.finish(30)
+	again = commands_after_in_game(session, 2)
+	check("after a level change the player joins its team and class again",
+		in_game and back and again[:2] == ["raw:jointeam red", "raw:joinclass heavyweapons"], again[:2])
+	second = session.reports("in_game")[1]["tick"] if len(session.reports("in_game")) > 1 else None
+	team = [entity["props"].get("m_iTeamNum") for tick, entity in own_entities(session) if second and tick > second]
+	check("its own entity is on red after the level change", team and team[-1] == 2,
+		f"m_iTeamNum {team[-1] if team else None}, exit {code}")
+	check("the level change session follows the tfplayer schema", not invalid_lines(validator, session.reports()))
+
+
+def a2s_info(address, port):
+	"""The server's A2S_INFO answer, b"" without one."""
+	query = b"\xff\xff\xff\xffTSource Engine Query\x00"
+	with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+		udp.settimeout(2)
+		try:
+			udp.sendto(query, (address, port))
+			answer = udp.recv(1400)
+			if answer[4:5] == b"A":
+				udp.sendto(query + answer[5:9], (address, port))
+				answer = udp.recv(1400)
+		except OSError:
+			return b""
+	return answer if answer[4:5] == b"I" else b""
+
+
+def vac_secured(answer):
+	"""The VAC byte of an A2S_INFO answer: whether the server is secure."""
+	at = 6
+	for _ in range(4):  # name, map, folder, game
+		at = answer.index(b"\0", at) + 1
+	return answer[at + 2 + 6] == 1  # after the app ID: players, max, bots, type, environment, visibility
+
+
+def check_lan_refused(options, validator):
+	deadline = time.time() + 240
+	secure = False
+	while time.time() < deadline and not secure:
+		answer = a2s_info(options.address, options.lan0_port)
+		secure = bool(answer) and vac_secured(answer)
+		if not secure:
+			time.sleep(2)
+	if not check("the sv_lan 0 server logs on to Steam and says it is secure", secure):
+		return
+	session = Session(options, ["--seconds", "10"], player=True, port=options.lan0_port)
+	code = session.finish()
+	end = session.reports("end")
+	message = end[0].get("message", "") if end else ""
+	check("the player refuses a server on sv_lan 0 with exit code 1",
+		code == 1 and end[0]["reason"] == "error" and "secure server" in message and not session.reports("connected"),
+		f"exit {code}: {message}")
+	check("the refusal follows the tfplayer schema", not invalid_lines(validator, session.reports()))
 
 
 def main():
-	parser = argparse.ArgumentParser(description="End-to-end test of libtfnet and tfsourcetv")
+	parser = argparse.ArgumentParser(description="End-to-end test of libtfnet, tfsourcetv and tfplayer")
 	parser.add_argument("--tfsourcetv", required=True)
-	parser.add_argument("--player-check", required=True)
+	parser.add_argument("--tfplayer", required=True)
 	parser.add_argument("--address", required=True, help="the server's address, not 127.0.0.1")
 	parser.add_argument("--demos", required=True, type=pathlib.Path, help="the server's tf/demos directory")
 	parser.add_argument("--game-port", type=int, default=27015)
 	parser.add_argument("--tv-port", type=int, default=27020)
+	parser.add_argument("--lan0-port", type=int, default=27115, help="the game port of the server on sv_lan 0")
 	parser.add_argument("--rcon-password", default=os.environ.get("RCON_PASSWORD", "tfdemo-e2e"))
+	parser.add_argument("--admin-password", default="tfdemo-e2e-admin",
+		help="the password of tfplayer-admin in the server's admins_simple.ini")
 	parser.add_argument("--schema", type=pathlib.Path,
 		default=pathlib.Path(__file__).resolve().parents[2] / "docs" / "schema")
 	parser.add_argument("--long-seconds", type=int, default=90)
@@ -328,12 +542,15 @@ def main():
 	rcon.run("tf_bot_quota 6; tf_bot_quota_mode normal; mp_waitingforplayers_cancel 1")
 	# The signon's 140 KB at SourceTV's default rate (8000 bytes a second) take 18 s.
 	rcon.run("tv_maxrate 0")
+	# SourceMod ignores its default PassInfoVar, _password: admin passwords need another.
+	rcon.run(f"sm config PassInfoVar {PASS_INFO_VAR}")
 	tables = record_demo(rcon, options.demos)
 	options.tables = str(tables)
 	if not check("a demo recorded on the server gives the send tables", tables.is_file(), tables):
 		sys.exit(1)
 
 	validator = schema_validator(options.schema, "tfsourcetv")
+	player_validator = schema_validator(options.schema, "tfplayer")
 	entities_validator = schema_validator(options.schema, "entities")
 	if validator is None:
 		print("e2e: jsonschema is not installed, the schema checks only parse the JSON", flush=True)
@@ -342,9 +559,13 @@ def main():
 	check_stdin(options, validator)
 	check_document(options, validator)
 	check_refused(options)
-	check_player(options)
+	check_player_walks(options, player_validator)
+	check_admin_menu(options, player_validator)
+	check_silence(options, rcon)
+	check_lan_refused(options, player_validator)
 	check_long_session(options, options.long_seconds)
 	check_level_change(options, rcon)
+	check_player_level_change(options, rcon, player_validator)
 	failed = RESULTS.count(False)
 	print(f"{len(RESULTS)} checks, {failed} failed", flush=True)
 	sys.exit(1 if failed else 0)

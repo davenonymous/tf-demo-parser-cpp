@@ -10,14 +10,25 @@
 
 namespace tfnet::detail {
 
+// The addresses a socket may connect to of those a name resolves to.
+enum class Peers : std::uint8_t {
+	Any,
+	// Private addresses only (private_address.hpp): the LAN guard's first
+	// half, decided before a socket exists, so that nothing is sent to
+	// another address and the refusal does not depend on routing.
+	PrivateOnly,
+};
+
 // A UDP socket connected to one server: it sends to it and receives only
 // from it, without blocking. POSIX sockets, or Winsock on Windows. Failures
 // are an Error of kind Network.
 class UdpSocket {
 public:
-	// Resolves "host:port" ("[v6 address]:port" for IPv6) and connects, to
-	// the name's IPv4 addresses first.
-	explicit UdpSocket(const std::string &address);
+	// Resolves "host:port" ("[v6 address]:port" for IPv6) and connects to
+	// the first of the name's addresses `peers` allows, its IPv4 addresses
+	// first. An Error of kind Rejected, naming the resolved addresses, when
+	// the name resolved but `peers` allows none of them.
+	UdpSocket(const std::string &address, Peers peers);
 	~UdpSocket();
 	UdpSocket(UdpSocket &&other) noexcept;
 	UdpSocket &operator=(UdpSocket &&other) noexcept;

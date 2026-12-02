@@ -25,10 +25,10 @@ has the conventions and the release process.
 | `include/tfnet/`, `include/tfnet.h` | libtfnet's C++ API and C API. |
 | `src/` | The library. `c_api.cpp` is the C API, sharing its internals with libtfnet's in `c_api_internal.hpp`; every other file belongs to the C++ library. Headers in `src/` are internal. |
 | `src/net/` | libtfnet: the channel, the connection, the sockets (`socket.cpp`, POSIX and Winsock) and its C API (`c_api.cpp`, built into the C library). |
-| `tools/common/` | The small JSON reader and writer and the JSON of values that both tools share. |
-| `tools/tfdemo/`, `tools/tfsourcetv/` | The tools. |
+| `tools/common/` | The small JSON reader and writer and the JSON of values that both tools share, and the session machinery of the tools that connect to a server (`session*`): options, commands, output, the end line and exit codes. |
+| `tools/tfdemo/`, `tools/tfsourcetv/`, `tools/tfplayer/` | The tools. |
 | `tests/` | The unit tests (`*_tests.cpp`), the C API test (`c_api_test.c`) and the schema check (`check_schemas.py`). |
-| `tests/e2e/` | The end-to-end test against a TF2 server in Docker (`run.sh`, `e2e.py`, `player_check.cpp`). |
+| `tests/e2e/` | The end-to-end test against TF2 servers in Docker (`run.sh`, `e2e.py`). |
 | `tests/data/` | The committed test demo and the description of all test data. |
 | `tests/consumer/` | A project that uses the library as a consumer would, for CI. |
 | `tests/differential/` | The comparison with tf-demo-parser. |
@@ -121,12 +121,22 @@ menus, a disconnect or nothing with the server side of a `tfnet::Channel`, and r
 Its send tables are a made-up class, so these tests need no demo. What needs a real server, such as SourceTV's
 own signon data, a level change and a player in a match, is the end-to-end test's.
 
+With the tools built too, `server_tools_tests.cpp` runs tfplayer's sessions against the same server
+(`tests/fake_connection.hpp` holds the client's side both share): a hold that ends, a weapon select followed by
+other controls, a menu chosen from, the end of the command lines while a hold runs. It also checks the menu
+lines' subscription, tfplayer's parsers of buttons, cvar answers and SteamIDs, and that each server tool knows
+every command it names when a text is no command. For these it links the static libraries `tfdemo_tfsourcetv` and
+`tfdemo_tfplayer`, each tool without its `main()`.
+
 ### schemas
 
 `check_schemas.py` runs every command of the tool on the first demo and validates the output against
 `docs/schema/` with Python's `jsonschema`. It also checks the tool's refusals: `splice` must refuse poses
 files with numbers JSON does not allow or the fields cannot hold, naming the field, and a command whose output
-cannot be written (to `/dev/full`, where it exists) must exit with 1. It is only added when the Python that CMake finds has `jsonschema`
+cannot be written (to `/dev/full`, where it exists) must exit with 1. With libtfnet it checks what
+`tfsourcetv` and `tfplayer` refuse without a server: usage errors must exit with 2 and name the problem, and a
+demo that cannot be read and, for `tfplayer`, a server on a public address must end with exit code 1 and an
+`end` line in the tool's schema. It is only added when the Python that CMake finds has `jsonschema`
 (`pip install jsonschema`); pick another Python with `-DPython3_EXECUTABLE=...`.
 
 ## Test data
@@ -213,24 +223,30 @@ tables; tf-demo-parser reports about 11,500 fewer properties per tick because of
 
 ## End-to-end test against a server
 
-libtfnet and tfsourcetv are tested against a real server: `tests/e2e/run.sh <build dir>` starts the public
-`ghcr.io/melkortf/tf2-sourcemod/i386` image in Docker on the host network (SourceTV on, `sv_lan 1`, no
-hibernation), and `tests/e2e/e2e.py` drives it over RCON with a bot match. It records a demo for the send
+libtfnet, tfsourcetv and tfplayer are tested against real servers: `tests/e2e/run.sh <build dir>` starts the
+public `ghcr.io/melkortf/tf2-sourcemod/i386` image in Docker on the host network twice: once with SourceTV,
+`sv_lan 1`, no hibernation and a SourceMod admin by name and password in its `admins_simple.ini`, once on
+`sv_lan 0`. `tests/e2e/e2e.py` drives the first over RCON with a bot match. It records a demo for the send
 tables, then checks a spectator session (signon, frames with the selected entities, events, the answer to a
 console command, a dump, statistics, the schema of every line), commands on stdin and its end, `--document`,
-a refused connection, a player that joins and walks (`tfnet_player_check`), a long session, and a level
-change during a session. It takes about seven minutes and needs Docker, Python 3 (with `jsonschema` for the
-schema checks) and a build with `tfsourcetv` and `tfnet_player_check`:
+a refused connection, a player that joins red as a soldier and walks (its own entity in frames), SourceMod's
+admin menu chosen from with `menu:` (and none for a player without the password), cvar answers, a silence
+the server drops the player for, the refusal of the `sv_lan 0` server once it is logged on to Steam, a long
+session, and a level change during a spectator's and a player's session (who joins its team and class again).
+No server queries cvars without a plugin, so the cvar answers are only checked as options and commands. It
+takes about ten minutes and needs Docker, Python 3 (with `jsonschema` for the schema checks) and a build with
+`tfsourcetv` and `tfplayer`:
 
 ```sh
 cmake --preset release -DTFDEMO_TEST_DATA=OFF
-cmake --build build/release --target tfsourcetv tfnet_player_check
+cmake --build build/release --target tfsourcetv tfplayer
 tests/e2e/run.sh build/release
 ```
 
-The server uses ports 27015 to 27020 and 26900 (`TF2_PORT` moves the first five); another server on the host
-network that holds them stops it from starting. `TF2_IMAGE` picks another image, `E2E_LONG_SECONDS` the length
-of the long session. The server's log is kept in a temporary directory, which the script names.
+The first server uses ports 27015 to 27020 and the LAN discovery ports 26900 to 26905 (`TF2_PORT` moves the
+first five), the second the five ports from 27115 (`TF2_LAN0_PORT`); another server on the host network that
+holds them stops it from starting. `TF2_IMAGE` picks another image, `E2E_LONG_SECONDS` the length of the long
+session. The servers' logs are kept in a temporary directory, which the script names.
 
 ## Consumer builds
 

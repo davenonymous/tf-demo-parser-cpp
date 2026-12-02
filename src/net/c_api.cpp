@@ -18,9 +18,10 @@
 
 using namespace tfdemo::capi;
 
-static_assert(std::variant_size_v<tfnet::Event> == TFNET_EVENT_STATS + 1 &&
+static_assert(std::variant_size_v<tfnet::Event> == TFNET_EVENT_CVAR_QUERY + 1 &&
 		std::is_same_v<std::variant_alternative_t<TFNET_EVENT_ENTITY_FRAME, tfnet::Event>, tfnet::EntityFrameEvent> &&
-		std::is_same_v<std::variant_alternative_t<TFNET_EVENT_STATS, tfnet::Event>, tfnet::StatsEvent>,
+		std::is_same_v<std::variant_alternative_t<TFNET_EVENT_STATS, tfnet::Event>, tfnet::StatsEvent> &&
+		std::is_same_v<std::variant_alternative_t<TFNET_EVENT_CVAR_QUERY, tfnet::Event>, tfnet::CvarQueryEvent>,
 	"tfnet_event_type numbers the alternatives of tfnet::Event");
 
 struct tfnet_options {
@@ -98,6 +99,36 @@ tfdemo_status require_text(const char *text, const char *what) {
 	return text ? TFDEMO_OK : failed(TFDEMO_ERROR_ARGUMENT, std::string(what) + " is required");
 }
 
+// A cvar answer of the C API's status and value; Argument when they do not
+// make one.
+tfnet::CvarAnswer cvar_answer_of(tfnet_cvar_status status, const char *value) {
+	switch (status) {
+	case TFNET_CVAR_VALUE:
+		if (!value) {
+			tfnet::fail(tfnet::ErrorKind::Argument, "a cvar answer of TFNET_CVAR_VALUE needs a value");
+		}
+		return std::string(value);
+	case TFNET_CVAR_NOT_FOUND: return tfnet::CvarStatus::NotFound;
+	case TFNET_CVAR_NOT_VALID: return tfnet::CvarStatus::NotValid;
+	case TFNET_CVAR_PROTECTED: return tfnet::CvarStatus::Protected;
+	case TFNET_CVAR_UNANSWERED: return tfnet::CvarStatus::Unanswered;
+	}
+	tfnet::fail(tfnet::ErrorKind::Argument, "unknown cvar status " + std::to_string(static_cast<int>(status)));
+}
+
+tfnet_cvar_status cvar_status_of(const tfnet::CvarAnswer &answer) {
+	if (std::holds_alternative<std::string>(answer)) {
+		return TFNET_CVAR_VALUE;
+	}
+	switch (std::get<tfnet::CvarStatus>(answer)) {
+	case tfnet::CvarStatus::NotFound: return TFNET_CVAR_NOT_FOUND;
+	case tfnet::CvarStatus::NotValid: return TFNET_CVAR_NOT_VALID;
+	case tfnet::CvarStatus::Protected: return TFNET_CVAR_PROTECTED;
+	case tfnet::CvarStatus::Unanswered: return TFNET_CVAR_UNANSWERED;
+	}
+	return TFNET_CVAR_UNANSWERED;
+}
+
 // Adds or removes a subscription of a set.
 template <typename Set, typename Value>
 void subscribe_in(Set &set, Value value, int on) {
@@ -149,6 +180,13 @@ tfdemo_status tfnet_options_set_version(tfnet_options *options, const char *vers
 	return guarded([&] { options->options.version = std::string(version); });
 }
 
+tfdemo_status tfnet_options_set_password(tfnet_options *options, const char *password) {
+	if (const tfdemo_status status = require_text(password, "a password"); status != TFDEMO_OK) {
+		return status;
+	}
+	return guarded([&] { options->options.password = password; });
+}
+
 tfdemo_status tfnet_options_set_steam_id(tfnet_options *options, uint64_t steam_id) {
 	options->options.steam_id = steam_id;
 	return TFDEMO_OK;
@@ -159,6 +197,14 @@ tfdemo_status tfnet_options_set_user_info(tfnet_options *options, const char *na
 		return failed(TFDEMO_ERROR_ARGUMENT, "a name and a value are required");
 	}
 	return guarded([&] { options->options.user_info[name] = value; });
+}
+
+tfdemo_status tfnet_options_set_cvar_answer(
+	tfnet_options *options, const char *name, tfnet_cvar_status status, const char *value) {
+	if (!name || !*name) {
+		return failed(TFDEMO_ERROR_ARGUMENT, "a cvar name is required");
+	}
+	return net_guarded([&] { options->options.cvar_answers[name] = cvar_answer_of(status, value); });
 }
 
 tfdemo_status tfnet_options_set_timeouts(
@@ -257,6 +303,18 @@ tfdemo_status tfnet_set_controls(tfnet_connection *connection, const tfnet_contr
 	});
 }
 
+tfdemo_status tfnet_set_cvar_answer(
+	tfnet_connection *connection, const char *name, tfnet_cvar_status status, const char *value) {
+	if (!name || !*name) {
+		return failed(TFDEMO_ERROR_ARGUMENT, "a cvar name is required");
+	}
+	return net_guarded([&] { connection->connection.set_cvar_answer(name, cvar_answer_of(status, value)); });
+}
+
+tfdemo_status tfnet_silence(tfnet_connection *connection, int32_t milliseconds) {
+	return net_guarded([&] { connection->connection.silence(std::chrono::milliseconds(milliseconds)); });
+}
+
 tfdemo_status tfnet_disconnect(tfnet_connection *connection, const char *reason) {
 	return net_guarded([&] { connection->connection.disconnect(reason ? reason : "Disconnect by user."); });
 }
@@ -277,6 +335,14 @@ tfdemo_status tfnet_subscribe_entity_class(tfnet_connection *connection, const c
 	return guarded([&] {
 		subscribe_in(connection->connection.subscriptions().entities, tfnet::EntitySelector::of_class(class_name), on);
 	});
+}
+
+tfdemo_status tfnet_subscribe_entity_self(tfnet_connection *connection, int on) {
+	if (connection->connection.kind() != tfnet::ConnectionKind::Player) {
+		return failed(TFDEMO_ERROR_STATE, "a spectator has no entity of its own");
+	}
+	return guarded(
+		[&] { subscribe_in(connection->connection.subscriptions().entities, tfnet::EntitySelector::self(), on); });
 }
 
 tfdemo_status tfnet_subscribe_prop(tfnet_connection *connection, const char *name, int on) {
@@ -311,6 +377,7 @@ tfdemo_status tfnet_subscribe(tfnet_connection *connection, tfnet_source source,
 	case TFNET_SOURCE_MENUS: subscriptions.menus = on != 0; return TFDEMO_OK;
 	case TFNET_SOURCE_CONVARS: subscriptions.convars = on != 0; return TFDEMO_OK;
 	case TFNET_SOURCE_PRINTS: subscriptions.prints = on != 0; return TFDEMO_OK;
+	case TFNET_SOURCE_CVAR_QUERIES: subscriptions.cvar_queries = on != 0; return TFDEMO_OK;
 	}
 	return failed(TFDEMO_ERROR_ARGUMENT, "unknown source " + std::to_string(static_cast<int>(source)));
 }
@@ -483,6 +550,25 @@ tfdemo_status tfnet_menu_of(const tfnet_connection *connection, size_t event, tf
 	return TFDEMO_OK;
 }
 
+size_t tfnet_menu_item_count(const tfnet_connection *connection, size_t event) {
+	const auto *menu = event_as<tfnet::MenuEvent>(connection, event);
+	return menu ? menu->items.size() : 0;
+}
+
+tfdemo_status tfnet_menu_item_at(const tfnet_connection *connection, size_t event, size_t item, tfnet_menu_item *out) {
+	clear_out(out);
+	const tfnet::MenuEvent *menu = nullptr;
+	if (const tfdemo_status status = require_event(connection, event, menu); status != TFDEMO_OK) {
+		return status;
+	}
+	if (!out || item >= menu->items.size()) {
+		return failed(TFDEMO_ERROR_ARGUMENT, "no out, or item " + std::to_string(item) + " out of range");
+	}
+	const tfnet::MenuItem &found = menu->items[item];
+	*out = tfnet_menu_item{found.key, found.text.c_str(), found.selectable ? 1 : 0};
+	return TFDEMO_OK;
+}
+
 size_t tfnet_convar_count(const tfnet_connection *connection, size_t event) {
 	const auto *convars = event_as<tfnet::ConVarsEvent>(connection, event);
 	return convars ? convars->convars.size() : 0;
@@ -511,6 +597,21 @@ tfdemo_status tfnet_convar(
 const char *tfnet_print_text(const tfnet_connection *connection, size_t event) {
 	const auto *print = event_as<tfnet::PrintEvent>(connection, event);
 	return print ? print->text.c_str() : nullptr;
+}
+
+tfdemo_status tfnet_cvar_query_of(const tfnet_connection *connection, size_t event, tfnet_cvar_query *out) {
+	clear_out(out);
+	const tfnet::CvarQueryEvent *query = nullptr;
+	if (const tfdemo_status status = require_event(connection, event, query); status != TFDEMO_OK) {
+		return status;
+	}
+	if (!out) {
+		return failed(TFDEMO_ERROR_ARGUMENT, "no cvar query to fill");
+	}
+	const auto *value = std::get_if<std::string>(&query->answer);
+	*out = tfnet_cvar_query{
+		query->name.c_str(), query->cookie, cvar_status_of(query->answer), value ? value->c_str() : ""};
+	return TFDEMO_OK;
 }
 
 tfdemo_status tfnet_event_stats(const tfnet_connection *connection, size_t event, tfnet_stats *out) {

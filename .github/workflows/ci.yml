@@ -11,8 +11,8 @@
 # GitHub release with them, the source tarball and SHA256SUMS, after
 # checking that the tag is the version of include/tfdemo/version.hpp; its
 # notes are the version's section of CHANGELOG.md. A v* tag and a manual run
-# also run the end-to-end test of libtfnet and tfsourcetv against a TF2
-# server in Docker (tests/e2e/run.sh), which the release needs.
+# also run the end-to-end test of libtfnet, tfsourcetv and tfplayer against
+# TF2 servers in Docker (tests/e2e/run.sh), which the release needs.
 #
 # The test data is the asset of the test-data-2 release (tests/data/README.md),
 # cached between runs under its SHA-256 (TFDEMO_TEST_DATA_SHA256 in
@@ -335,10 +335,10 @@ jobs:
         run: python -m pip install "jsonschema==${JSONSCHEMA_VERSION}"
       - name: Pull the server image
         run: docker pull ghcr.io/melkortf/tf2-sourcemod/i386:latest
-      - name: Build tfsourcetv and the player check
+      - name: Build tfsourcetv and tfplayer
         run: |
           cmake --preset release -DTFDEMO_TEST_DATA=OFF
-          cmake --build build/release --parallel --target tfsourcetv tfnet_player_check
+          cmake --build build/release --parallel --target tfsourcetv tfplayer
       - name: Run the end-to-end test
         run: tests/e2e/run.sh build/release
 

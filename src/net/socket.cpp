@@ -3,10 +3,14 @@
 #include "socket.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstring>
+#include <memory>
+#include <string>
 #include <vector>
 
+#include "private_address.hpp"
 #include "tfnet/error.hpp"
 
 #if defined(_WIN32)
@@ -21,6 +25,7 @@
 #else
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -120,22 +125,73 @@ std::vector<const addrinfo *> ipv4_first(const addrinfo *found) {
 	return entries;
 }
 
+// Whether a resolved address is private (private_address.hpp).
+bool is_private(const sockaddr *address) noexcept {
+	if (address->sa_family == AF_INET) {
+		std::array<std::uint8_t, 4> bytes{};
+		std::memcpy(bytes.data(), &reinterpret_cast<const sockaddr_in *>(address)->sin_addr, bytes.size());
+		return is_private_ipv4(bytes);
+	}
+	if (address->sa_family == AF_INET6) {
+		std::array<std::uint8_t, 16> bytes{};
+		std::memcpy(bytes.data(), &reinterpret_cast<const sockaddr_in6 *>(address)->sin6_addr, bytes.size());
+		return is_private_ipv6(bytes);
+	}
+	return false;
+}
+
+// A resolved address as numbers, "host:port", for messages.
+std::string numeric_address(const addrinfo *entry) {
+	char name[NI_MAXHOST] = {};
+	char service[NI_MAXSERV] = {};
+	getnameinfo(entry->ai_addr, static_cast<socklen_t>(entry->ai_addrlen), name, sizeof(name), service, sizeof(service),
+		NI_NUMERICHOST | NI_NUMERICSERV);
+	return std::string(name) + ":" + service;
+}
+
+// Frees what getaddrinfo() found.
+struct FreeAddresses {
+	void operator()(addrinfo *found) const noexcept { freeaddrinfo(found); }
+};
+
+// The LAN guard's refusal of a name whose addresses are all public: the
+// address, or the name and every address it resolved to.
+std::string no_private_address(const std::string &address, const std::vector<std::string> &resolved) {
+	constexpr const char *kPrivate = "(loopback, RFC 1918, link-local, CGNAT, IPv6 unique local or link-local)";
+	constexpr const char *kWhy = ": tfnet players only join servers on sv_lan 1";
+	if (resolved.size() == 1) {
+		return resolved.front() + " is no private address " + kPrivate + kWhy;
+	}
+	std::string names;
+	for (const std::string &name : resolved) {
+		names += (names.empty() ? "" : ", ") + name;
+	}
+	return address + " has no private address " + kPrivate + ", only " + names + kWhy;
+}
+
 }  // namespace
 
-UdpSocket::UdpSocket(const std::string &address) : handle_(kNoSocket), buffer_(kBufferSize) {
+UdpSocket::UdpSocket(const std::string &address, Peers peers) : handle_(kNoSocket), buffer_(kBufferSize) {
 	start_sockets();
 	const auto [host, port] = split_address(address);
 	addrinfo hints{};
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_DGRAM;
 	hints.ai_protocol = IPPROTO_UDP;
-	addrinfo *found = nullptr;
-	const int resolved = getaddrinfo(host.c_str(), port.c_str(), &hints, &found);
-	if (resolved != 0 || !found) {
+	addrinfo *resolved_list = nullptr;
+	const int resolved = getaddrinfo(host.c_str(), port.c_str(), &hints, &resolved_list);
+	if (resolved != 0 || !resolved_list) {
 		fail(ErrorKind::Network, "cannot resolve " + address + ": " + gai_strerror(resolved));
 	}
+	const std::unique_ptr<addrinfo, FreeAddresses> found(resolved_list);
+	const std::vector<const addrinfo *> entries = ipv4_first(found.get());
+	std::vector<std::string> refused;
 	std::string last_failure = "no address";
-	for (const addrinfo *entry : ipv4_first(found)) {
+	for (const addrinfo *entry : entries) {
+		if (peers == Peers::PrivateOnly && !is_private(entry->ai_addr)) {
+			refused.push_back(numeric_address(entry));
+			continue;
+		}
 		const NativeSocket socket = ::socket(entry->ai_family, entry->ai_socktype, entry->ai_protocol);
 		if (static_cast<std::intptr_t>(socket) == kNoSocket) {
 			last_failure = describe(last_error());
@@ -149,18 +205,14 @@ UdpSocket::UdpSocket(const std::string &address) : handle_(kNoSocket), buffer_(k
 			close_socket(static_cast<std::intptr_t>(socket));
 			continue;
 		}
-		char name[NI_MAXHOST] = {};
-		char service[NI_MAXSERV] = {};
-		getnameinfo(entry->ai_addr, static_cast<socklen_t>(entry->ai_addrlen), name, sizeof(name), service,
-			sizeof(service), NI_NUMERICHOST | NI_NUMERICSERV);
-		peer_ = std::string(name) + ":" + service;
+		peer_ = numeric_address(entry);
 		handle_ = static_cast<std::intptr_t>(socket);
-		break;
+		return;
 	}
-	freeaddrinfo(found);
-	if (handle_ == kNoSocket) {
-		fail(ErrorKind::Network, "cannot open a UDP socket to " + address + ": " + last_failure);
+	if (refused.size() == entries.size()) {
+		fail(ErrorKind::Rejected, no_private_address(address, refused));
 	}
+	fail(ErrorKind::Network, "cannot open a UDP socket to " + address + ": " + last_failure);
 }
 
 UdpSocket::~UdpSocket() { close(); }

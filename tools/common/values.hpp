@@ -1,8 +1,8 @@
 // Copyright 2026 davenonymous
 // SPDX-License-Identifier: MIT
 //
-// The JSON of the values both tools print, so that tfdemo and tfsourcetv
-// print a property, an event or a user message the same way.
+// The JSON of the values the tools print, so that tfdemo, tfsourcetv and
+// tfplayer print a property, an event or a user message the same way.
 #pragma once
 
 #include <set>

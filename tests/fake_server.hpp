@@ -7,7 +7,9 @@
 // server side of a tfnet::Channel and reads what the client sends.
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -42,6 +44,13 @@ namespace fake {
 
 // The challenge the server hands out; its packets carry it.
 inline constexpr std::uint32_t kServerChallenge = 0x0BADC0DE;
+// The anonymous game server SteamID a server on sv_lan 1 sends.
+inline constexpr std::uint64_t kServerSteamId = 90071996842377216ull;
+
+// What a Steam challenge says of the server: not secure (sv_lan 1), secure
+// (VAC secured, as a server on sv_lan 0 once logged on to Steam), or
+// nothing, its SteamID and secure byte left out.
+enum class Security : std::uint8_t { NotSecure, Secure, Unknown };
 
 // A UDP socket bound to a port of its own on 127.0.0.1. It answers the
 // address the last datagram came from.
@@ -140,11 +149,14 @@ private:
 
 // A server that accepts one client: it answers the challenge request and
 // the connect (accept(), on a thread), then exchanges netchan packets with
-// it (queue, transmit, receive).
+// it (queue, transmit, receive). With AuthProtocol::Steam its challenge
+// says what `security` gives.
 class Server {
 public:
-	explicit Server(tfdemo::AuthProtocol auth = tfdemo::AuthProtocol::HashedCdKey) : auth_(auth) {}
-	~Server() { join(); }
+	explicit Server(
+		tfdemo::AuthProtocol auth = tfdemo::AuthProtocol::HashedCdKey, Security security = Security::NotSecure)
+		: auth_(auth), security_(security) {}
+	~Server() { stop(); }
 	Server(const Server &) = delete;
 	Server &operator=(const Server &) = delete;
 
@@ -155,6 +167,12 @@ public:
 	// for 10 seconds at most.
 	void accept() {
 		handshake_ = std::thread([this] { accepted_ = answer_handshake(); });
+	}
+
+	// Ends the handshake's thread without waiting for a connect.
+	void stop() {
+		stopped_ = true;
+		join();
 	}
 
 	// Waits for the handshake's thread; whether the client connected.
@@ -213,9 +231,23 @@ private:
 		}
 	}
 
+	// The connect challenge; one of Security::Unknown ends its Steam data
+	// after the key size, as a challenge too short for the SteamID.
+	std::vector<std::uint8_t> challenge_for(std::uint32_t client_challenge) const {
+		std::vector<std::uint8_t> bytes = tfdemo::write_connectionless(tfdemo::ConnectChallenge{
+			kServerChallenge, client_challenge, auth_, kServerSteamId, security_ == Security::Secure});
+		if (auth_ == tfdemo::AuthProtocol::Steam && security_ == Security::Unknown) {
+			// The header, kind, magic, both challenges, auth protocol and key
+			// size come first; then the SteamID (8 bytes) and secure (1).
+			constexpr std::ptrdiff_t kSteamIdAt = 4 + 1 + 4 + 4 + 4 + 4 + 2;
+			bytes.erase(bytes.begin() + kSteamIdAt, bytes.begin() + kSteamIdAt + 9);
+		}
+		return bytes;
+	}
+
 	bool answer_handshake() {
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-		while (std::chrono::steady_clock::now() < deadline) {
+		while (!stopped_ && std::chrono::steady_clock::now() < deadline) {
 			const auto datagram = socket_.receive(std::chrono::milliseconds(50));
 			if (!datagram ||
 				tfdemo::datagram_kind(datagram->data(), datagram->size()) != tfdemo::DatagramKind::Connectionless) {
@@ -228,8 +260,7 @@ private:
 				continue;
 			}
 			if (const auto *get = std::get_if<tfdemo::GetChallenge>(&packet)) {
-				socket_.send(tfdemo::write_connectionless(
-					tfdemo::ConnectChallenge{kServerChallenge, get->client_challenge, auth_, std::nullopt, false}));
+				socket_.send(challenge_for(get->client_challenge));
 			} else if (const auto *connect = std::get_if<tfdemo::ConnectRequest>(&packet)) {
 				connect_request_ = *connect;
 				socket_.send(tfdemo::write_connectionless(tfdemo::ConnectionAccepted{connect->client_challenge}));
@@ -240,6 +271,8 @@ private:
 	}
 
 	tfdemo::AuthProtocol auth_;
+	Security security_;
+	std::atomic<bool> stopped_{false};
 	ServerSocket socket_;
 	tfnet::Channel channel_{kServerChallenge};
 	tfdemo::ConnectRequest connect_request_;

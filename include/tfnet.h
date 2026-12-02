@@ -30,7 +30,7 @@ typedef struct tfnet_connection tfnet_connection;
 
 typedef enum tfnet_kind {
 	TFNET_SPECTATOR = 0, /* SourceTV's port (tv_port) */
-	TFNET_PLAYER = 1 /* the game port; only a server on sv_lan 1 accepts it */
+	TFNET_PLAYER = 1 /* the game port; only a server on sv_lan 1 accepts it (see tfnet_connect for the LAN guard) */
 } tfnet_kind;
 
 typedef enum tfnet_phase {
@@ -53,12 +53,32 @@ TFDEMO_API tfdemo_status tfnet_options_set_tables(tfnet_options *options, const 
 TFDEMO_API tfdemo_status tfnet_options_set_name(tfnet_options *options, const char *name);
 /* The game version to connect with; asked of the server when not set. */
 TFDEMO_API tfdemo_status tfnet_options_set_version(tfnet_options *options, const char *version);
+/* The server's password (sv_password; tv_password for SourceTV), sent in
+ * the connect; "" for none, the default. */
+TFDEMO_API tfdemo_status tfnet_options_set_password(tfnet_options *options, const char *password);
 /* Players only: the SteamID64 the server sees. */
 TFDEMO_API tfdemo_status tfnet_options_set_steam_id(tfnet_options *options, uint64_t steam_id);
-/* A client cvar sent to the server and answered to its queries
- * (cl_updaterate, cl_interp, ...); cl_cmdrate sets how often packets go
- * out. */
+/* A client cvar sent to the server at every signon (cl_updaterate,
+ * cl_interp, ...); cl_cmdrate sets how often packets go out. A cvar query
+ * without an answer of its own (tfnet_options_set_cvar_answer) is answered
+ * with its value. */
 TFDEMO_API tfdemo_status tfnet_options_set_user_info(tfnet_options *options, const char *name, const char *value);
+
+/* How a cvar query is answered. */
+typedef enum tfnet_cvar_status {
+	TFNET_CVAR_VALUE = 0, /* with a value */
+	TFNET_CVAR_NOT_FOUND = 1, /* no cvar of that name */
+	TFNET_CVAR_NOT_VALID = 2, /* a console command of that name, no cvar */
+	TFNET_CVAR_PROTECTED = 3, /* a cvar the server may not query */
+	TFNET_CVAR_UNANSWERED = 4 /* no answer at all */
+} tfnet_cvar_status;
+
+/* The answer to the server's queries of a cvar: `value` with
+ * TFNET_CVAR_VALUE (required then), the status alone otherwise (`value` is
+ * ignored). A cvar with neither an answer nor user info is answered
+ * TFNET_CVAR_NOT_FOUND. tfnet_set_cvar_answer changes it while connected. */
+TFDEMO_API tfdemo_status tfnet_options_set_cvar_answer(
+	tfnet_options *options, const char *name, tfnet_cvar_status status, const char *value);
 /* How long the handshake may take and how long the server may stay silent,
  * in milliseconds (defaults 10000 and 30000), each above 0 and at most 24
  * hours. During a signon the server may stay silent for 300 seconds at
@@ -75,7 +95,15 @@ TFDEMO_API tfdemo_status tfnet_options_set_parse(tfnet_options *options, const t
  * server's reason, TFDEMO_ERROR_TIMEOUT without an answer,
  * TFDEMO_ERROR_NETWORK when the address does not resolve,
  * TFDEMO_ERROR_ARGUMENT for options that cannot work (no tables, a
- * spectator on a game port). */
+ * spectator on a game port). The LAN guard of players, always on:
+ * TFDEMO_ERROR_REJECTED, before anything is sent, when the address resolves
+ * to no private address (IPv4 loopback, 10/8, 172.16/12, 192.168/16,
+ * 169.254/16, 100.64/10; IPv6 ::1, fc00::/7, fe80::/10; a private one is
+ * chosen when there is one), and before the connect when the server's
+ * challenge does not say it is not secure (not VAC secured). A server on
+ * sv_lan 1 always says it is not secure; one on sv_lan 0 says so with
+ * -insecure or before its Steam logon, and then refuses the made-up
+ * ticket. */
 TFDEMO_API tfdemo_status tfnet_connect(const tfnet_options *options, tfnet_connection **out);
 /* Disconnects (when still connected) and frees the connection. */
 TFDEMO_API void tfnet_free(tfnet_connection *connection);
@@ -106,12 +134,26 @@ typedef struct tfnet_controls {
 	float view_angles[3]; /* pitch, yaw, roll in degrees */
 	int has_movement; /* 0: forward and side movement follow the movement buttons */
 	float movement[3]; /* forward, side, up when has_movement */
-	uint8_t impulse; /* sent once */
-	int32_t weapon_select; /* an entity index, sent once; 0 for none */
+	/* An impulse, sent once; 0 for none. It stays pending until a user
+	 * command carried it: a later tfnet_set_controls with 0 keeps it. */
+	uint8_t impulse;
+	/* An entity index, sent once and kept pending as the impulse is; 0 for
+	 * none. */
+	int32_t weapon_select;
 } tfnet_controls;
 
 /* TFDEMO_ERROR_STATE for a spectator. */
 TFDEMO_API tfdemo_status tfnet_set_controls(tfnet_connection *connection, const tfnet_controls *controls);
+/* The answer to the server's queries of a cvar from now on, as
+ * tfnet_options_set_cvar_answer takes it. */
+TFDEMO_API tfdemo_status tfnet_set_cvar_answer(
+	tfnet_connection *connection, const char *name, tfnet_cvar_status status, const char *value);
+/* Sends nothing at all for `milliseconds` (above 0, at most 24 hours): no
+ * packet, so neither NET_Tick nor user commands nor a disconnect's last
+ * packet; then carries on with what was queued. Polling goes on receiving,
+ * and the server's silence counts only from the end of it. Another call
+ * starts the silence again. TFDEMO_ERROR_STATE once disconnected. */
+TFDEMO_API tfdemo_status tfnet_silence(tfnet_connection *connection, int32_t milliseconds);
 /* Ends the connection with a reason the server gets; the next poll reports
  * it (TFNET_EVENT_DISCONNECTED, cause TFNET_CAUSE_LOCAL). */
 TFDEMO_API tfdemo_status tfnet_disconnect(tfnet_connection *connection, const char *reason);
@@ -122,6 +164,10 @@ TFDEMO_API tfdemo_status tfnet_disconnect(tfnet_connection *connection, const ch
  * or every entity of a class. on 0 ends a subscription. */
 TFDEMO_API tfdemo_status tfnet_subscribe_entity_index(tfnet_connection *connection, int32_t index, int on);
 TFDEMO_API tfdemo_status tfnet_subscribe_entity_class(tfnet_connection *connection, const char *class_name, int on);
+/* A player's own entity (its player slot + 1 as the server info of every
+ * signon tells it), reported like one selected by index;
+ * TFDEMO_ERROR_STATE for a spectator. */
+TFDEMO_API tfdemo_status tfnet_subscribe_entity_self(tfnet_connection *connection, int on);
 /* The properties reported, by name or "table.name"; m_vecOrigin,
  * m_angRotation and m_flSimulationTime while none is subscribed. */
 TFDEMO_API tfdemo_status tfnet_subscribe_prop(tfnet_connection *connection, const char *name, int on);
@@ -137,7 +183,8 @@ typedef enum tfnet_source {
 	TFNET_SOURCE_CHAT = 1, /* TFNET_EVENT_CHAT */
 	TFNET_SOURCE_MENUS = 2, /* TFNET_EVENT_MENU */
 	TFNET_SOURCE_CONVARS = 3, /* TFNET_EVENT_CONVARS */
-	TFNET_SOURCE_PRINTS = 4 /* TFNET_EVENT_PRINT */
+	TFNET_SOURCE_PRINTS = 4, /* TFNET_EVENT_PRINT */
+	TFNET_SOURCE_CVAR_QUERIES = 5 /* TFNET_EVENT_CVAR_QUERY */
 } tfnet_source;
 
 TFDEMO_API tfdemo_status tfnet_subscribe(tfnet_connection *connection, tfnet_source source, int on);
@@ -159,7 +206,8 @@ typedef enum tfnet_event_type {
 	TFNET_EVENT_MENU = 8,
 	TFNET_EVENT_CONVARS = 9,
 	TFNET_EVENT_PRINT = 10,
-	TFNET_EVENT_STATS = 11
+	TFNET_EVENT_STATS = 11,
+	TFNET_EVENT_CVAR_QUERY = 12
 } tfnet_event_type;
 
 /* The events of the last poll, valid until the next poll; an index out of
@@ -229,11 +277,34 @@ typedef struct tfnet_menu {
 
 TFDEMO_API tfdemo_status tfnet_menu_of(const tfnet_connection *connection, size_t event, tfnet_menu *out);
 
+/* An item of a menu: a line of its text that starts with a key, as
+ * SourceMod's radio menus write them ("->1. text" to choose, "1. text"
+ * not). */
+typedef struct tfnet_menu_item {
+	int32_t key; /* 1 to 9, 0 for the tenth */
+	const char *text; /* after the key's "N. " */
+	int selectable; /* 1: its key is in the menu's keys */
+} tfnet_menu_item;
+
+TFDEMO_API size_t tfnet_menu_item_count(const tfnet_connection *connection, size_t event);
+TFDEMO_API tfdemo_status tfnet_menu_item_at(
+	const tfnet_connection *connection, size_t event, size_t item, tfnet_menu_item *out);
+
 TFDEMO_API size_t tfnet_convar_count(const tfnet_connection *connection, size_t event);
 TFDEMO_API tfdemo_status tfnet_convar(
 	const tfnet_connection *connection, size_t event, size_t convar, const char **name, const char **value);
 
 TFDEMO_API const char *tfnet_print_text(const tfnet_connection *connection, size_t event);
+
+/* A cvar query of the server and how it was answered. */
+typedef struct tfnet_cvar_query {
+	const char *name;
+	int32_t cookie; /* the query's, sent back with the answer */
+	tfnet_cvar_status status;
+	const char *value; /* "" unless status is TFNET_CVAR_VALUE */
+} tfnet_cvar_query;
+
+TFDEMO_API tfdemo_status tfnet_cvar_query_of(const tfnet_connection *connection, size_t event, tfnet_cvar_query *out);
 
 typedef struct tfnet_stats {
 	uint64_t packets_received;

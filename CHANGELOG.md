@@ -6,6 +6,50 @@ within a major version. A release's section is its release notes.
 
 ## [Unreleased]
 
+### Added
+
+- libtfnet: a server password, `ConnectOptions::password` (C: `tfnet_options_set_password`), sent with the
+  connect.
+- libtfnet: answers to the server's cvar queries apart from the user info. `ConnectOptions::cvar_answers` gives
+  each cvar a value or a status (not found, not valid, protected, or no answer at all), and
+  `Connection::set_cvar_answer` changes it while connected. Cvars without an answer are answered with their user
+  info value, others as not found, as before. The new `cvar_queries` subscription reports every query with its
+  answer (`CvarQueryEvent`). C: `tfnet_options_set_cvar_answer`, `tfnet_set_cvar_answer`,
+  `TFNET_SOURCE_CVAR_QUERIES`, `TFNET_EVENT_CVAR_QUERY` and `tfnet_cvar_query_of`.
+- libtfnet: `EntitySelector::self()` reports a player's own entity in every frame, also after a level change
+  (C: `tfnet_subscribe_entity_self`).
+- libtfnet: `Connection::silence(duration)` makes a connection send nothing for a while, then carry on; the
+  server's silence counts only from its end (C: `tfnet_silence`).
+- libtfnet: `MenuEvent::items`, the items of a menu with their key, text and whether they can be chosen, read
+  from SourceMod's radio menu lines (C: `tfnet_menu_item_count`, `tfnet_menu_item_at`).
+- **The `tfplayer` tool.** Joins a server on `sv_lan 1` as a headless player for tests: it picks a team and a
+  class after every signon, holds buttons, looks, moves, selects weapons, chooses menu items, answers the
+  server's cvar queries as told and can fall silent, and prints what it is sent as JSON lines, as `tfsourcetv`
+  does, with its own entity as `--entity self`. The end of stdin lets a running `hold:`, `silence:` or `wait:`
+  run out before the session ends. See [docs/tfplayer.md](docs/tfplayer.md).
+- tfsourcetv: the `menu` line has the menu's `items`, each with its `key`, `text` and whether it is
+  `selectable`.
+
+### Changed
+
+- libtfnet: the LAN guard keeps players to LAN servers. A player connection is refused (`ErrorKind::Rejected`,
+  `TFDEMO_ERROR_REJECTED`) when the server's address resolves to no private address, before anything is sent
+  (a private one is chosen when the name has one), or when the server's challenge does not say it is not
+  secure, before the connect is sent. A server on `sv_lan 1` always says it is not secure; one on `sv_lan 0`
+  says so with `-insecure` or before its Steam logon, and then rejects the made-up ticket. Spectators are not
+  affected.
+- libtfnet: an impulse and a weapon select (`Controls::impulse` and `Controls::weapon_select`,
+  `tfnet_controls.impulse` and `tfnet_controls.weapon_select`) stay pending until a user command carried them.
+  `set_controls` with an impulse or a weapon select of 0 now keeps the pending one instead of cancelling it;
+  another value replaces it.
+- tfsourcetv: `--entity self`, `subscribe:entity self` and `unsubscribe:entity self` are refused (a usage
+  error, or an `error` line on stdin): a spectator has no entity of its own. Before, `self` was taken as a
+  class name.
+- tfsourcetv: the end of stdin (`--stdin`) ends the session only once every command read ran and the delay of
+  the last `wait:` ran out, as `wait:` promises. Before, a trailing `wait:` was cut short.
+- tfsourcetv: `wait:` takes at most 86400000 milliseconds (24 hours), as every other duration of the tools;
+  more is a usage error, or an `error` line on stdin.
+
 ## [1.2.0] - 2026-12-01
 
 ### Added
