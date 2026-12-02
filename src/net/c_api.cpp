@@ -99,9 +99,9 @@ tfdemo_status require_text(const char *text, const char *what) {
 	return text ? TFDEMO_OK : failed(TFDEMO_ERROR_ARGUMENT, std::string(what) + " is required");
 }
 
-// A cvar answer of the C API's status and value; Argument when they do not
-// make one.
-tfnet::CvarAnswer cvar_answer_of(tfnet_cvar_status status, const char *value) {
+// A cvar answer of the C API's status (c_enum_value of a tfnet_cvar_status)
+// and value; Argument when they do not make one.
+tfnet::CvarAnswer cvar_answer_of(int status, const char *value) {
 	switch (status) {
 	case TFNET_CVAR_VALUE:
 		if (!value) {
@@ -112,8 +112,8 @@ tfnet::CvarAnswer cvar_answer_of(tfnet_cvar_status status, const char *value) {
 	case TFNET_CVAR_NOT_VALID: return tfnet::CvarStatus::NotValid;
 	case TFNET_CVAR_PROTECTED: return tfnet::CvarStatus::Protected;
 	case TFNET_CVAR_UNANSWERED: return tfnet::CvarStatus::Unanswered;
+	default: tfnet::fail(tfnet::ErrorKind::Argument, "unknown cvar status " + std::to_string(status));
 	}
-	tfnet::fail(tfnet::ErrorKind::Argument, "unknown cvar status " + std::to_string(static_cast<int>(status)));
 }
 
 tfnet_cvar_status cvar_status_of(const tfnet::CvarAnswer &answer) {
@@ -204,7 +204,7 @@ tfdemo_status tfnet_options_set_cvar_answer(
 	if (!name || !*name) {
 		return failed(TFDEMO_ERROR_ARGUMENT, "a cvar name is required");
 	}
-	return net_guarded([&] { options->options.cvar_answers[name] = cvar_answer_of(status, value); });
+	return net_guarded([&] { options->options.cvar_answers[name] = cvar_answer_of(c_enum_value(status), value); });
 }
 
 tfdemo_status tfnet_options_set_timeouts(
@@ -308,7 +308,8 @@ tfdemo_status tfnet_set_cvar_answer(
 	if (!name || !*name) {
 		return failed(TFDEMO_ERROR_ARGUMENT, "a cvar name is required");
 	}
-	return net_guarded([&] { connection->connection.set_cvar_answer(name, cvar_answer_of(status, value)); });
+	return net_guarded(
+		[&] { connection->connection.set_cvar_answer(name, cvar_answer_of(c_enum_value(status), value)); });
 }
 
 tfdemo_status tfnet_silence(tfnet_connection *connection, int32_t milliseconds) {

@@ -193,6 +193,16 @@ std::optional<Command> player_command(PlayerState &state, const std::string &pre
 	return std::nullopt;
 }
 
+// The button of a lower case name; null for none.
+const ButtonName *button_named(const std::string &name) {
+	for (const ButtonName &button : kButtonNames) {
+		if (name == button.name) {
+			return &button;
+		}
+	}
+	return nullptr;
+}
+
 }  // namespace
 
 std::uint32_t buttons_of(const std::string &text) {
@@ -201,9 +211,8 @@ std::uint32_t buttons_of(const std::string &text) {
 	}
 	std::uint32_t buttons = 0;
 	for (const std::string &name : split(text, '+')) {
-		const auto *const found = std::find_if(kButtonNames.begin(), kButtonNames.end(),
-			[&name](const ButtonName &button) { return name == button.name; });
-		if (found == kButtonNames.end()) {
+		const ButtonName *const found = button_named(name);
+		if (!found) {
 			throw BadValue("unknown button \"" + name + "\"");
 		}
 		buttons |= found->bit;

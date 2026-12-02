@@ -21,6 +21,17 @@
 #include "tfdemo/match.hpp"
 #include "tfdemo/parser.hpp"
 
+// The int a C caller passed for an enum. C allows any int there, but C++
+// must not load an enum outside its range, so its bytes are read as an int
+// before any check (`value` is the parameter itself, never a copy of it).
+template <typename Enum>
+int c_enum_value(const Enum &value) noexcept {
+	static_assert(std::is_enum_v<Enum> && sizeof(Enum) == sizeof(int), "a C enum the size of an int");
+	int raw = 0;
+	std::memcpy(&raw, &value, sizeof raw);
+	return raw;
+}
+
 // The analysers a parser runs with the summary option.
 struct ParserSummary {
 	tfdemo::MatchAnalyser match;
